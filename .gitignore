@@ -15,3 +15,11 @@ coverage/
 
 # OS files
 .DS_Store
+
+# Local-only files
+.gitattributes
+AGENTS.md
+
+# Local-only files
+backend/.gitattributes
+backend/AGENTS.md
