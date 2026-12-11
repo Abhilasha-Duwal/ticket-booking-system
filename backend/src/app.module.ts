@@ -3,8 +3,10 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { BookingModule } from './booking/booking.module';
 import { validateEnvironment } from './config/env.validation';
 import { createTypeOrmOptions } from './config/typeorm.config';
+import { TicketTypeModule } from './ticket-type/ticket-type.module';
 
 @Module({
   imports: [
@@ -18,6 +20,8 @@ import { createTypeOrmOptions } from './config/typeorm.config';
       inject: [ConfigService],
       useFactory: createTypeOrmOptions,
     }),
+    BookingModule,
+    TicketTypeModule,
   ],
   controllers: [AppController],
   providers: [AppService],
