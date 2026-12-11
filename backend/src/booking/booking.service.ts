@@ -36,6 +36,7 @@ import {
   BookingItemResponseDto,
   BookingResponseDto,
 } from './dto/booking-response.dto';
+import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
 import {
   MAX_QUANTITY_PER_TICKET_TYPE,
   MAX_TOTAL_QUANTITY,
@@ -62,6 +63,8 @@ export class BookingService {
     private readonly bookingRepository: Repository<Booking>,
     @InjectRepository(BookingItem)
     private readonly bookingItemRepository: Repository<BookingItem>,
+    @InjectRepository(Payment)
+    private readonly paymentRepository: Repository<Payment>,
   ) {}
 
   async createBooking(
@@ -99,6 +102,84 @@ export class BookingService {
         throw this.toBookingException(error);
       }
     }
+  }
+
+  /**
+   * Reads a single booking for its owner. Ownership is part of the lookup
+   * predicate, so an unknown ID and another user's booking produce the same
+   * 404. This path is strictly read-only: no transaction, no lock, no write.
+   */
+  async getBookingForUser(
+    userId: string,
+    bookingId: string,
+  ): Promise<BookingDetailResponseDto> {
+    // `select` uses entity property names. Omitting `idempotencyKey` here
+    // keeps the key out of the response even if the mapping changes later.
+    const booking = await this.bookingRepository.findOne({
+      where: { id: bookingId, userId },
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        totalAmount: true,
+        currency: true,
+        expiresAt: true,
+        paidAt: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+
+    if (!booking) {
+      throw new NotFoundException(`Booking "${bookingId}" was not found.`);
+    }
+
+    const [bookingItems, payment] = await Promise.all([
+      this.bookingItemRepository.find({
+        where: { bookingId: booking.id },
+        order: { ticketTypeId: 'ASC' },
+      }),
+      // Only allowlisted payment columns are read; provider references and
+      // failure details must never leave the service.
+      this.paymentRepository.findOne({
+        where: { bookingId: booking.id },
+        select: {
+          status: true,
+          amount: true,
+          currency: true,
+          attemptedAt: true,
+          completedAt: true,
+        },
+      }),
+    ]);
+
+    return {
+      id: booking.id,
+      userId: booking.userId,
+      status: booking.status,
+      totalAmount: booking.totalAmount,
+      currency: booking.currency,
+      expiresAt: booking.expiresAt,
+      paidAt: booking.paidAt,
+      createdAt: booking.createdAt,
+      updatedAt: booking.updatedAt,
+      items: bookingItems.map((bookingItem) => ({
+        ticketTypeId: bookingItem.ticketTypeId,
+        ticketTypeName: bookingItem.ticketTypeNameSnapshot,
+        unitPrice: bookingItem.unitPriceSnapshot,
+        quantity: bookingItem.quantity,
+        lineTotal: bookingItem.lineTotal,
+      })),
+      payment: payment
+        ? {
+            status: payment.status,
+            amount: payment.amount,
+            currency: payment.currency,
+            attemptedAt: payment.attemptedAt,
+            completedAt: payment.completedAt,
+          }
+        : null,
+    };
   }
 
   /**

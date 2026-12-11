@@ -2,15 +2,19 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Get,
   Headers,
   HttpStatus,
+  Param,
   Post,
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { BookingService } from './booking.service';
+import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
 import { BookingResponseDto } from './dto/booking-response.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
+import { FindBookingParamsDto } from './dto/find-booking-params.dto';
 
 const MAX_HEADER_LENGTH = 64;
 
@@ -50,5 +54,16 @@ export class BookingController {
     response.status(result.created ? HttpStatus.CREATED : HttpStatus.OK);
 
     return result.booking;
+  }
+
+  @Get(':id')
+  async getOne(
+    @Headers('x-user-id') userId: string | undefined,
+    @Param() params: FindBookingParamsDto,
+  ): Promise<BookingDetailResponseDto> {
+    return this.bookingService.getBookingForUser(
+      readRequiredHeader(userId, 'x-user-id'),
+      params.id,
+    );
   }
 }

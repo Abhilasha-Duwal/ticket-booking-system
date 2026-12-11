@@ -1,9 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
 import type { Response } from 'express';
-import { BookingStatus } from '../entities';
+import { BookingStatus, PaymentStatus } from '../entities';
 import { BookingController } from './booking.controller';
 import { BookingService } from './booking.service';
+import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
 import { BookingResponseDto } from './dto/booking-response.dto';
 
 const VIP_ID = '11111111-1111-4111-8111-111111111111';
@@ -32,7 +33,10 @@ function buildBookingResponse(): BookingResponseDto {
 
 describe('BookingController', () => {
   let controller: BookingController;
-  const bookingService = { createBooking: jest.fn() };
+  const bookingService = {
+    createBooking: jest.fn(),
+    getBookingForUser: jest.fn(),
+  };
   let response: { status: jest.Mock };
 
   beforeEach(async () => {
@@ -123,5 +127,63 @@ describe('BookingController', () => {
     expect(bookingService.createBooking).toHaveBeenCalledWith(
       expect.objectContaining({ userId: 'user-1', idempotencyKey: 'key-1' }),
     );
+  });
+
+  describe('getOne', () => {
+    const BOOKING_ID = '99999999-9999-4999-8999-999999999999';
+
+    function detail(): BookingDetailResponseDto {
+      const booking = buildBookingResponse();
+
+      return {
+        id: booking.id,
+        userId: booking.userId,
+        status: booking.status,
+        totalAmount: booking.totalAmount,
+        currency: booking.currency,
+        expiresAt: booking.expiresAt,
+        paidAt: null,
+        createdAt: booking.createdAt,
+        updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+        items: booking.items,
+        payment: {
+          status: PaymentStatus.PENDING,
+          amount: '100.00',
+          currency: 'USD',
+          attemptedAt: new Date('2026-01-01T00:00:00.000Z'),
+          completedAt: null,
+        },
+      };
+    }
+
+    it('delegates to the service with the trimmed user ID and booking ID', async () => {
+      const booking = detail();
+      bookingService.getBookingForUser.mockResolvedValue(booking);
+
+      await expect(
+        controller.getOne(' user-1 ', { id: BOOKING_ID }),
+      ).resolves.toBe(booking);
+      expect(bookingService.getBookingForUser).toHaveBeenCalledWith(
+        'user-1',
+        BOOKING_ID,
+      );
+    });
+
+    it('requires the x-user-id header', async () => {
+      await expect(
+        controller.getOne(undefined, { id: BOOKING_ID }),
+      ).rejects.toThrow('Header "x-user-id" is required.');
+      await expect(
+        controller.getOne('   ', { id: BOOKING_ID }),
+      ).rejects.toThrow('Header "x-user-id" is required.');
+      expect(bookingService.getBookingForUser).not.toHaveBeenCalled();
+    });
+
+    it('rejects a user ID longer than the stored column allows', async () => {
+      await expect(
+        controller.getOne('u'.repeat(65), { id: BOOKING_ID }),
+      ).rejects.toThrow('Header "x-user-id" must be at most 64 characters.');
+      expect(bookingService.getBookingForUser).not.toHaveBeenCalled();
+    });
   });
 });

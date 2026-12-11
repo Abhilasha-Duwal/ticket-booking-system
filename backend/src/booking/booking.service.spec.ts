@@ -79,6 +79,24 @@ function buildBookingItem(overrides: Partial<BookingItem> = {}): BookingItem {
   };
 }
 
+function buildPayment(overrides: Partial<Payment> = {}): Payment {
+  return {
+    id: '77777777-7777-4777-8777-777777777777',
+    bookingId: '99999999-9999-4999-8999-999999999999',
+    amount: '200.00',
+    currency: 'USD',
+    status: PaymentStatus.PENDING,
+    providerReference: null,
+    failureReason: null,
+    attemptedAt: new Date('2026-01-01T00:00:00.000Z'),
+    completedAt: null,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+    booking: undefined as unknown as Booking,
+    ...overrides,
+  };
+}
+
 function mysqlError(errno: number, code: string, message: string): Error {
   return Object.assign(new Error(message), {
     errno,
@@ -113,6 +131,7 @@ describe('BookingService', () => {
   let dataSource: { transaction: jest.Mock };
   let bookingRepository: { findOne: jest.Mock };
   let bookingItemRepository: { find: jest.Mock };
+  let paymentRepository: { findOne: jest.Mock };
   let findOneTicketType: jest.Mock;
   let insertBooking: jest.Mock;
   let insertBookingItems: jest.Mock;
@@ -201,6 +220,7 @@ describe('BookingService', () => {
     };
     bookingRepository = { findOne: jest.fn().mockResolvedValue(null) };
     bookingItemRepository = { find: jest.fn().mockResolvedValue([]) };
+    paymentRepository = { findOne: jest.fn().mockResolvedValue(null) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -213,6 +233,10 @@ describe('BookingService', () => {
         {
           provide: getRepositoryToken(BookingItem),
           useValue: bookingItemRepository,
+        },
+        {
+          provide: getRepositoryToken(Payment),
+          useValue: paymentRepository,
         },
       ],
     }).compile();
@@ -640,5 +664,170 @@ describe('BookingService', () => {
 
     expect(dataSource.transaction).toHaveBeenCalledTimes(1);
     expect(bookingRepository.findOne).toHaveBeenCalledTimes(2);
+  });
+
+  describe('getBookingForUser', () => {
+    const BOOKING_ID = '99999999-9999-4999-8999-999999999999';
+
+    it('returns the booking, snapshot items and allowlisted payment details', async () => {
+      const booking = buildBooking();
+      const gaItem = buildBookingItem({
+        id: '66666666-6666-4666-8666-666666666666',
+        ticketTypeId: GA_ID,
+        ticketTypeNameSnapshot: 'General Admission',
+        unitPriceSnapshot: '10.00',
+        quantity: 1,
+        lineTotal: '10.00',
+      });
+      const vipItem = buildBookingItem();
+      const payment = buildPayment({
+        providerReference: 'prov_secret',
+        failureReason: 'card_declined',
+      });
+
+      bookingRepository.findOne.mockResolvedValue(booking);
+      bookingItemRepository.find.mockResolvedValue([vipItem, gaItem]);
+      paymentRepository.findOne.mockResolvedValue(payment);
+
+      const result = await service.getBookingForUser('user-1', BOOKING_ID);
+
+      expect(result).toEqual({
+        id: booking.id,
+        userId: 'user-1',
+        status: BookingStatus.PENDING_PAYMENT,
+        totalAmount: '200.00',
+        currency: 'USD',
+        expiresAt: booking.expiresAt,
+        paidAt: null,
+        createdAt: booking.createdAt,
+        updatedAt: booking.updatedAt,
+        items: [
+          {
+            ticketTypeId: VIP_ID,
+            ticketTypeName: 'VIP',
+            unitPrice: '100.00',
+            quantity: 2,
+            lineTotal: '200.00',
+          },
+          {
+            ticketTypeId: GA_ID,
+            ticketTypeName: 'General Admission',
+            unitPrice: '10.00',
+            quantity: 1,
+            lineTotal: '10.00',
+          },
+        ],
+        payment: {
+          status: PaymentStatus.PENDING,
+          amount: '200.00',
+          currency: 'USD',
+          attemptedAt: payment.attemptedAt,
+          completedAt: null,
+        },
+      });
+
+      expect(JSON.stringify(result)).not.toContain('prov_secret');
+      expect(JSON.stringify(result)).not.toContain('card_declined');
+      expect(JSON.stringify(result)).not.toContain('idempotencyKey');
+    });
+
+    it('looks the booking up by booking ID and owner, without selecting the idempotency key', async () => {
+      bookingRepository.findOne.mockResolvedValue(buildBooking());
+
+      await service.getBookingForUser('user-1', BOOKING_ID);
+
+      const options = bookingRepository.findOne.mock.calls[0][0] as {
+        where: Record<string, unknown>;
+        select: Record<string, boolean>;
+      };
+
+      expect(options.where).toEqual({ id: BOOKING_ID, userId: 'user-1' });
+      expect(options.select).toEqual({
+        id: true,
+        userId: true,
+        status: true,
+        totalAmount: true,
+        currency: true,
+        expiresAt: true,
+        paidAt: true,
+        createdAt: true,
+        updatedAt: true,
+      });
+      expect(options.select).not.toHaveProperty('idempotencyKey');
+    });
+
+    it('orders items by ticket type and reads only allowlisted payment columns', async () => {
+      bookingRepository.findOne.mockResolvedValue(buildBooking());
+
+      await service.getBookingForUser('user-1', BOOKING_ID);
+
+      expect(bookingItemRepository.find).toHaveBeenCalledWith({
+        where: { bookingId: BOOKING_ID },
+        order: { ticketTypeId: 'ASC' },
+      });
+      expect(paymentRepository.findOne).toHaveBeenCalledWith({
+        where: { bookingId: BOOKING_ID },
+        select: {
+          status: true,
+          amount: true,
+          currency: true,
+          attemptedAt: true,
+          completedAt: true,
+        },
+      });
+    });
+
+    it('returns 404 for an unknown booking ID without reading items or payment', async () => {
+      bookingRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.getBookingForUser('user-1', BOOKING_ID),
+      ).rejects.toMatchObject({
+        status: 404,
+        message: `Booking "${BOOKING_ID}" was not found.`,
+      });
+
+      expect(bookingItemRepository.find).not.toHaveBeenCalled();
+      expect(paymentRepository.findOne).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 for a booking owned by another user', async () => {
+      bookingRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.getBookingForUser('other-user', BOOKING_ID),
+      ).rejects.toBeInstanceOf(NotFoundException);
+
+      expect(bookingRepository.findOne).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: { id: BOOKING_ID, userId: 'other-user' },
+        }),
+      );
+      expect(bookingItemRepository.find).not.toHaveBeenCalled();
+    });
+
+    it('returns payment: null when the booking has no payment row', async () => {
+      bookingRepository.findOne.mockResolvedValue(buildBooking());
+      paymentRepository.findOne.mockResolvedValue(null);
+
+      const result = await service.getBookingForUser('user-1', BOOKING_ID);
+
+      expect(result.payment).toBeNull();
+    });
+
+    it('performs no transaction, lock or write', async () => {
+      bookingRepository.findOne.mockResolvedValue(buildBooking());
+
+      await service.getBookingForUser('user-1', BOOKING_ID);
+
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+      expect(manager.findOne).not.toHaveBeenCalled();
+      expect(manager.createQueryBuilder).not.toHaveBeenCalled();
+      expect(manager.getRepository).not.toHaveBeenCalled();
+      expect(insertBooking).not.toHaveBeenCalled();
+      expect(insertBookingItems).not.toHaveBeenCalled();
+      expect(insertPayment).not.toHaveBeenCalled();
+      expect(updateBuilder.execute).not.toHaveBeenCalled();
+    });
   });
 });
