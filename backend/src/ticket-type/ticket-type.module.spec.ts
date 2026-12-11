@@ -2,7 +2,9 @@ import 'reflect-metadata';
 import { MODULE_METADATA } from '@nestjs/common/constants';
 import { TypeOrmModule, getRepositoryToken } from '@nestjs/typeorm';
 import { TicketType } from '../entities';
+import { TicketTypeController } from './ticket-type.controller';
 import { TicketTypeModule } from './ticket-type.module';
+import { TicketTypeService } from './ticket-type.service';
 
 type FeatureModuleMetadata = {
   module?: unknown;
@@ -35,5 +37,19 @@ describe('TicketTypeModule', () => {
       .filter((token) => token !== undefined);
 
     expect(repositoryTokens).toEqual([getRepositoryToken(TicketType)]);
+  });
+
+  it('registers the ticket type controller and service', () => {
+    const controllers = (Reflect.getMetadata(
+      MODULE_METADATA.CONTROLLERS,
+      TicketTypeModule,
+    ) ?? []) as unknown[];
+    const providers = (Reflect.getMetadata(
+      MODULE_METADATA.PROVIDERS,
+      TicketTypeModule,
+    ) ?? []) as unknown[];
+
+    expect(controllers).toEqual([TicketTypeController]);
+    expect(providers).toEqual([TicketTypeService]);
   });
 });
