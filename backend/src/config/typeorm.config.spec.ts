@@ -1,4 +1,6 @@
 import { ConfigService } from '@nestjs/config';
+import { DatabaseNamingStrategy } from '../database/database-naming.strategy';
+import { Booking, BookingItem, Payment, TicketType } from '../entities';
 import { createTypeOrmOptions } from './typeorm.config';
 
 const databaseSettings: Record<string, unknown> = {
@@ -65,6 +67,25 @@ describe('createTypeOrmOptions', () => {
     const { configService } = createConfigService({ autoLoadEntities: false });
 
     expect(createTypeOrmOptions(configService).autoLoadEntities).toBe(true);
+  });
+
+  it('registers all application entities', () => {
+    const { configService } = createConfigService();
+
+    expect(createTypeOrmOptions(configService).entities).toEqual([
+      TicketType,
+      Booking,
+      BookingItem,
+      Payment,
+    ]);
+  });
+
+  it('uses the project naming strategy for relation unique keys', () => {
+    const { configService } = createConfigService();
+
+    expect(createTypeOrmOptions(configService).namingStrategy).toBeInstanceOf(
+      DatabaseNamingStrategy,
+    );
   });
 
   it('sets the connect timeout to 10000 milliseconds', () => {
