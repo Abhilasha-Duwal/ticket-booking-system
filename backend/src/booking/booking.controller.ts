@@ -4,6 +4,7 @@ import {
   Controller,
   Get,
   Headers,
+  HttpCode,
   HttpStatus,
   Param,
   Post,
@@ -15,6 +16,7 @@ import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
 import { BookingResponseDto } from './dto/booking-response.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { FindBookingParamsDto } from './dto/find-booking-params.dto';
+import { PayBookingDto } from './dto/pay-booking.dto';
 
 const MAX_HEADER_LENGTH = 64;
 
@@ -54,6 +56,25 @@ export class BookingController {
     response.status(result.created ? HttpStatus.CREATED : HttpStatus.OK);
 
     return result.booking;
+  }
+
+  /**
+   * Simulated payment. `outcome` is a simulation switch, not a real charge:
+   * no payment provider or external API is contacted. Both simulated outcomes
+   * answer 200 with the same body shape as `GET /bookings/:id`.
+   */
+  @Post(':id/pay')
+  @HttpCode(HttpStatus.OK)
+  async pay(
+    @Headers('x-user-id') userId: string | undefined,
+    @Param() params: FindBookingParamsDto,
+    @Body() body: PayBookingDto,
+  ): Promise<BookingDetailResponseDto> {
+    return this.bookingService.payForBooking({
+      userId: readRequiredHeader(userId, 'x-user-id'),
+      bookingId: params.id,
+      outcome: body.outcome,
+    });
   }
 
   @Get(':id')

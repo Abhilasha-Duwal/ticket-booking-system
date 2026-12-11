@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -31,6 +32,8 @@ import {
   BookingCreationResult,
   CreateBookingCommand,
   CreateBookingItem,
+  PayBookingCommand,
+  PayBookingTransactionResult,
 } from './booking.types';
 import {
   BookingItemResponseDto,
@@ -41,12 +44,27 @@ import {
   MAX_QUANTITY_PER_TICKET_TYPE,
   MAX_TOTAL_QUANTITY,
 } from './dto/create-booking.dto';
+import { SimulatedPaymentOutcome } from './dto/pay-booking.dto';
 
 /** Reservations hold inventory for 10 minutes. */
 export const RESERVATION_TTL_MS = 10 * 60 * 1000;
 
 /** A deadlocked transaction is replayed at most twice. */
 export const MAX_DEADLOCK_RETRIES = 2;
+
+/**
+ * Every guarded write must change exactly one row. Anything else means the
+ * transaction's assumptions no longer hold, so it aborts instead of leaving
+ * partially applied inventory or payment state behind.
+ */
+function assertSingleRowAffected(
+  affected: number | null | undefined,
+  message: string,
+): void {
+  if (affected !== 1) {
+    throw new InternalServerErrorException(message);
+  }
+}
 
 type PricedItem = {
   ticketType: TicketType;
@@ -180,6 +198,427 @@ export class BookingService {
           }
         : null,
     };
+  }
+
+  /**
+   * Applies a simulated payment to a pending booking.
+   *
+   * The simulation is deterministic: the caller chooses `SUCCESS` or
+   * `FAILURE` and no external provider is contacted. HTTP exceptions for the
+   * settlement outcome are raised only after the transaction has committed, so
+   * a late expiry cannot roll back the inventory release and status changes
+   * that the response reports as already applied.
+   */
+  async payForBooking(
+    command: PayBookingCommand,
+  ): Promise<BookingDetailResponseDto> {
+    const result = await this.payWithRetries(command);
+
+    switch (result.outcome) {
+      case 'PAID':
+      case 'FAILED':
+        // Re-read through the retrieval path so the pay response and
+        // `GET /bookings/:id` share one column allowlist and one parser.
+        return this.getBookingForUser(command.userId, command.bookingId);
+      case 'EXPIRED':
+        throw new ConflictException(
+          `Booking "${command.bookingId}" has expired and can no longer be paid.`,
+        );
+      case 'NOT_FOUND':
+        throw new NotFoundException(
+          `Booking "${command.bookingId}" was not found.`,
+        );
+      case 'INELIGIBLE':
+        throw new ConflictException(
+          this.toIneligiblePaymentMessage(result.status, command.bookingId),
+        );
+    }
+  }
+
+  /**
+   * Replays the settlement transaction on MySQL deadlocks. Replaying is safe
+   * because a deadlock rolled the whole transaction back, and the returned
+   * result (including `EXPIRED`) is produced again by the replayed attempt.
+   */
+  private async payWithRetries(
+    command: PayBookingCommand,
+  ): Promise<PayBookingTransactionResult> {
+    let retries = 0;
+
+    for (;;) {
+      try {
+        return await this.payInTransaction(command);
+      } catch (error) {
+        if (isDeadlockError(error) && retries < MAX_DEADLOCK_RETRIES) {
+          retries += 1;
+          continue;
+        }
+
+        throw this.toBookingException(error);
+      }
+    }
+  }
+
+  private toIneligiblePaymentMessage(
+    status: BookingStatus,
+    bookingId: string,
+  ): string {
+    switch (status) {
+      case BookingStatus.CONFIRMED:
+        return `Booking "${bookingId}" has already been paid.`;
+      case BookingStatus.PAYMENT_FAILED:
+        return `Booking "${bookingId}" has already failed payment and cannot be paid again.`;
+      case BookingStatus.EXPIRED:
+        return `Booking "${bookingId}" has expired and can no longer be paid.`;
+      case BookingStatus.CANCELLED:
+        return `Booking "${bookingId}" was cancelled.`;
+      default:
+        return `Booking "${bookingId}" can no longer be paid.`;
+    }
+  }
+
+  /**
+   * Settlement transaction. The booking row is locked first and is the single
+   * serialization point for concurrent payers, so a second attempt observes the
+   * first attempt's terminal status instead of paying twice.
+   *
+   * Business outcomes that must persist (paid, failed, expired) are returned
+   * rather than thrown. Only genuine abort conditions throw inside the
+   * callback, so the transaction rolls back.
+   */
+  private async payInTransaction(
+    command: PayBookingCommand,
+  ): Promise<PayBookingTransactionResult> {
+    return this.dataSource.transaction(async (manager) => {
+      const booking = await manager.findOne(Booking, {
+        where: { id: command.bookingId, userId: command.userId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!booking) {
+        return { outcome: 'NOT_FOUND' };
+      }
+
+      if (booking.status !== BookingStatus.PENDING_PAYMENT) {
+        return { outcome: 'INELIGIBLE', status: booking.status };
+      }
+
+      // The expiry decision is made by MySQL while the booking row is locked,
+      // and the returned UTC wall clock is reused for every write below. One
+      // captured instant therefore drives the guard predicates and the stored
+      // timestamps, instead of mixing several clocks mid-transaction.
+      const [clock] = (await manager.query(
+        `SELECT expires_at <= UTC_TIMESTAMP(3) AS expired,
+                CAST(UTC_TIMESTAMP(3) AS CHAR) AS db_now
+           FROM bookings
+          WHERE id = ?`,
+        [booking.id],
+      )) as Array<{ expired: number | string; db_now: string }>;
+
+      if (!clock) {
+        throw new InternalServerErrorException(
+          `Booking "${booking.id}" could not be re-read for payment.`,
+        );
+      }
+
+      const dbNow = clock.db_now;
+      const expired = Number(clock.expired) === 1;
+
+      // The payment must be validated before any inventory is touched; a
+      // booking without exactly one pending payment aborts untouched.
+      const payments = await manager.find(Payment, {
+        where: { bookingId: booking.id },
+      });
+
+      if (
+        payments.length !== 1 ||
+        payments[0].status !== PaymentStatus.PENDING
+      ) {
+        throw new InternalServerErrorException(
+          `Booking "${booking.id}" has no pending payment.`,
+        );
+      }
+
+      const bookingItems = await manager.find(BookingItem, {
+        where: { bookingId: booking.id },
+        order: { ticketTypeId: 'ASC' },
+      });
+
+      if (bookingItems.length === 0) {
+        throw new InternalServerErrorException(
+          `Booking "${booking.id}" has no booking items.`,
+        );
+      }
+
+      if (expired) {
+        await this.releaseReservedInventory(manager, booking.id, bookingItems);
+        await this.markBookingExpired(manager, booking, dbNow);
+        await this.settlePayment(
+          manager,
+          booking.id,
+          dbNow,
+          PaymentStatus.FAILED,
+          'RESERVATION_EXPIRED',
+        );
+
+        return { outcome: 'EXPIRED' };
+      }
+
+      if (command.outcome === SimulatedPaymentOutcome.FAILURE) {
+        await this.releaseReservedInventory(manager, booking.id, bookingItems);
+        await this.markBookingPaymentFailed(manager, booking, dbNow);
+        await this.settlePayment(
+          manager,
+          booking.id,
+          dbNow,
+          PaymentStatus.FAILED,
+          'SIMULATED_FAILURE',
+        );
+
+        return { outcome: 'FAILED' };
+      }
+
+      await this.sellReservedInventory(manager, booking.id, bookingItems);
+      await this.markBookingConfirmed(manager, booking, dbNow);
+      await this.settlePayment(
+        manager,
+        booking.id,
+        dbNow,
+        PaymentStatus.SUCCEEDED,
+        null,
+      );
+
+      return { outcome: 'PAID' };
+    });
+  }
+
+  /**
+   * Locks every ticket type referenced by the booking in ascending ID order,
+   * matching the order used when the reservation was created. A consistent
+   * order across booking creation and payment prevents lock cycles.
+   */
+  private async lockBookingInventory(
+    manager: EntityManager,
+    bookingId: string,
+    bookingItems: BookingItem[],
+  ): Promise<Map<string, TicketType>> {
+    const orderedItems = [...bookingItems].sort((left, right) => {
+      const leftId = left.ticketTypeId.toLowerCase();
+      const rightId = right.ticketTypeId.toLowerCase();
+
+      if (leftId < rightId) {
+        return -1;
+      }
+
+      return leftId > rightId ? 1 : 0;
+    });
+
+    const ticketTypes = new Map<string, TicketType>();
+
+    for (const item of orderedItems) {
+      const ticketType = await manager.findOne(TicketType, {
+        where: { id: item.ticketTypeId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!ticketType) {
+        throw new InternalServerErrorException(
+          `Ticket type "${item.ticketTypeId}" for booking "${bookingId}" was not found.`,
+        );
+      }
+
+      ticketTypes.set(ticketType.id.toLowerCase(), ticketType);
+    }
+
+    return ticketTypes;
+  }
+
+  /**
+   * Returns reserved stock for an unpaid booking. The decrement is guarded, so
+   * an accounting drift aborts the transaction instead of driving the counter
+   * negative or releasing more than was reserved.
+   */
+  private async releaseReservedInventory(
+    manager: EntityManager,
+    bookingId: string,
+    bookingItems: BookingItem[],
+  ): Promise<void> {
+    const ticketTypes = await this.lockBookingInventory(
+      manager,
+      bookingId,
+      bookingItems,
+    );
+
+    for (const item of bookingItems) {
+      const ticketType = ticketTypes.get(item.ticketTypeId.toLowerCase());
+
+      if (!ticketType) {
+        throw new InternalServerErrorException(
+          `Ticket type "${item.ticketTypeId}" for booking "${bookingId}" was not locked.`,
+        );
+      }
+
+      const updateResult = await manager
+        .createQueryBuilder()
+        .update(TicketType)
+        .set({ reservedQuantity: () => 'reserved_quantity - :quantity' })
+        .where('id = :ticketTypeId', { ticketTypeId: ticketType.id })
+        .andWhere('reserved_quantity >= :quantity')
+        .setParameter('quantity', item.quantity)
+        .execute();
+
+      assertSingleRowAffected(
+        updateResult.affected,
+        `Reserved inventory for ticket type "${ticketType.code}" could not be released.`,
+      );
+    }
+  }
+
+  /**
+   * Converts the reservation into a sale. Reserved and sold move by the same
+   * quantity, so the total inventory invariant is unchanged, and the decrement
+   * is guarded like every other inventory write.
+   */
+  private async sellReservedInventory(
+    manager: EntityManager,
+    bookingId: string,
+    bookingItems: BookingItem[],
+  ): Promise<void> {
+    const ticketTypes = await this.lockBookingInventory(
+      manager,
+      bookingId,
+      bookingItems,
+    );
+
+    for (const item of bookingItems) {
+      const ticketType = ticketTypes.get(item.ticketTypeId.toLowerCase());
+
+      if (!ticketType) {
+        throw new InternalServerErrorException(
+          `Ticket type "${item.ticketTypeId}" for booking "${bookingId}" was not locked.`,
+        );
+      }
+
+      const updateResult = await manager
+        .createQueryBuilder()
+        .update(TicketType)
+        .set({
+          reservedQuantity: () => 'reserved_quantity - :quantity',
+          soldQuantity: () => 'sold_quantity + :quantity',
+        })
+        .where('id = :ticketTypeId', { ticketTypeId: ticketType.id })
+        .andWhere('reserved_quantity >= :quantity')
+        .setParameter('quantity', item.quantity)
+        .execute();
+
+      assertSingleRowAffected(
+        updateResult.affected,
+        `Reserved inventory for ticket type "${ticketType.code}" could not be sold.`,
+      );
+    }
+  }
+
+  private async markBookingExpired(
+    manager: EntityManager,
+    booking: Booking,
+    dbNow: string,
+  ): Promise<void> {
+    const updateResult = await manager
+      .createQueryBuilder()
+      .update(Booking)
+      .set({ status: BookingStatus.EXPIRED })
+      .where('id = :bookingId', { bookingId: booking.id })
+      .andWhere('user_id = :userId', { userId: booking.userId })
+      .andWhere('status = :pendingPayment', {
+        pendingPayment: BookingStatus.PENDING_PAYMENT,
+      })
+      .andWhere('expires_at <= :dbNow')
+      .setParameter('dbNow', dbNow)
+      .execute();
+
+    assertSingleRowAffected(
+      updateResult.affected,
+      `Booking "${booking.id}" could not be expired.`,
+    );
+  }
+
+  private async markBookingPaymentFailed(
+    manager: EntityManager,
+    booking: Booking,
+    dbNow: string,
+  ): Promise<void> {
+    const updateResult = await manager
+      .createQueryBuilder()
+      .update(Booking)
+      .set({ status: BookingStatus.PAYMENT_FAILED })
+      .where('id = :bookingId', { bookingId: booking.id })
+      .andWhere('user_id = :userId', { userId: booking.userId })
+      .andWhere('status = :pendingPayment', {
+        pendingPayment: BookingStatus.PENDING_PAYMENT,
+      })
+      .andWhere('expires_at > :dbNow')
+      .setParameter('dbNow', dbNow)
+      .execute();
+
+    assertSingleRowAffected(
+      updateResult.affected,
+      `Booking "${booking.id}" could not be marked as failed.`,
+    );
+  }
+
+  private async markBookingConfirmed(
+    manager: EntityManager,
+    booking: Booking,
+    dbNow: string,
+  ): Promise<void> {
+    const updateResult = await manager
+      .createQueryBuilder()
+      .update(Booking)
+      .set({
+        status: BookingStatus.CONFIRMED,
+        paidAt: () => ':dbNow',
+      })
+      .where('id = :bookingId', { bookingId: booking.id })
+      .andWhere('user_id = :userId', { userId: booking.userId })
+      .andWhere('status = :pendingPayment', {
+        pendingPayment: BookingStatus.PENDING_PAYMENT,
+      })
+      .andWhere('expires_at > :dbNow')
+      .setParameter('dbNow', dbNow)
+      .execute();
+
+    assertSingleRowAffected(
+      updateResult.affected,
+      `Booking "${booking.id}" could not be confirmed.`,
+    );
+  }
+
+  private async settlePayment(
+    manager: EntityManager,
+    bookingId: string,
+    dbNow: string,
+    status: PaymentStatus,
+    failureReason: string | null,
+  ): Promise<void> {
+    const updateResult = await manager
+      .createQueryBuilder()
+      .update(Payment)
+      .set({
+        status,
+        failureReason,
+        completedAt: () => ':dbNow',
+      })
+      .where('booking_id = :bookingId', { bookingId })
+      .andWhere('status = :pendingPayment', {
+        pendingPayment: PaymentStatus.PENDING,
+      })
+      .setParameter('dbNow', dbNow)
+      .execute();
+
+    assertSingleRowAffected(
+      updateResult.affected,
+      `Pending payment for booking "${bookingId}" could not be settled.`,
+    );
   }
 
   /**

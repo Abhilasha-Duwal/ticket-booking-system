@@ -6,6 +6,7 @@ import { BookingController } from './booking.controller';
 import { BookingService } from './booking.service';
 import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
 import { BookingResponseDto } from './dto/booking-response.dto';
+import { SimulatedPaymentOutcome } from './dto/pay-booking.dto';
 
 const VIP_ID = '11111111-1111-4111-8111-111111111111';
 const IDEMPOTENCY_KEY = '2f6a2f0e-8f0e-4a43-9a51-2a4c3f39b1f0';
@@ -36,6 +37,7 @@ describe('BookingController', () => {
   const bookingService = {
     createBooking: jest.fn(),
     getBookingForUser: jest.fn(),
+    payForBooking: jest.fn(),
   };
   let response: { status: jest.Mock };
 
@@ -184,6 +186,104 @@ describe('BookingController', () => {
         controller.getOne('u'.repeat(65), { id: BOOKING_ID }),
       ).rejects.toThrow('Header "x-user-id" must be at most 64 characters.');
       expect(bookingService.getBookingForUser).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('pay', () => {
+    const BOOKING_ID = '99999999-9999-4999-8999-999999999999';
+
+    function detail(): BookingDetailResponseDto {
+      const booking = buildBookingResponse();
+
+      return {
+        id: booking.id,
+        userId: booking.userId,
+        status: BookingStatus.CONFIRMED,
+        totalAmount: booking.totalAmount,
+        currency: booking.currency,
+        expiresAt: booking.expiresAt,
+        paidAt: new Date('2026-01-01T00:00:00.000Z'),
+        createdAt: booking.createdAt,
+        updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+        items: booking.items,
+        payment: {
+          status: PaymentStatus.SUCCEEDED,
+          amount: '100.00',
+          currency: 'USD',
+          attemptedAt: new Date('2026-01-01T00:00:00.000Z'),
+          completedAt: new Date('2026-01-01T00:00:00.000Z'),
+        },
+      };
+    }
+
+    it('delegates the trimmed user ID, booking ID and simulated outcome', async () => {
+      const paid = detail();
+      bookingService.payForBooking.mockResolvedValue(paid);
+
+      await expect(
+        controller.pay(
+          ' user-1 ',
+          { id: BOOKING_ID },
+          { outcome: SimulatedPaymentOutcome.SUCCESS },
+        ),
+      ).resolves.toBe(paid);
+      expect(bookingService.payForBooking).toHaveBeenCalledWith({
+        userId: 'user-1',
+        bookingId: BOOKING_ID,
+        outcome: SimulatedPaymentOutcome.SUCCESS,
+      });
+    });
+
+    it('passes a simulated failure through unchanged', async () => {
+      const failed = detail();
+      bookingService.payForBooking.mockResolvedValue(failed);
+
+      await controller.pay(
+        'user-1',
+        { id: BOOKING_ID },
+        {
+          outcome: SimulatedPaymentOutcome.FAILURE,
+        },
+      );
+
+      expect(bookingService.payForBooking).toHaveBeenCalledWith(
+        expect.objectContaining({ outcome: SimulatedPaymentOutcome.FAILURE }),
+      );
+    });
+
+    it('requires the x-user-id header', async () => {
+      await expect(
+        controller.pay(
+          undefined,
+          { id: BOOKING_ID },
+          {
+            outcome: SimulatedPaymentOutcome.SUCCESS,
+          },
+        ),
+      ).rejects.toThrow('Header "x-user-id" is required.');
+      await expect(
+        controller.pay(
+          '   ',
+          { id: BOOKING_ID },
+          {
+            outcome: SimulatedPaymentOutcome.SUCCESS,
+          },
+        ),
+      ).rejects.toThrow('Header "x-user-id" is required.');
+      expect(bookingService.payForBooking).not.toHaveBeenCalled();
+    });
+
+    it('rejects a user ID longer than the stored column allows', async () => {
+      await expect(
+        controller.pay(
+          'u'.repeat(65),
+          { id: BOOKING_ID },
+          {
+            outcome: SimulatedPaymentOutcome.SUCCESS,
+          },
+        ),
+      ).rejects.toThrow('Header "x-user-id" must be at most 64 characters.');
+      expect(bookingService.payForBooking).not.toHaveBeenCalled();
     });
   });
 });

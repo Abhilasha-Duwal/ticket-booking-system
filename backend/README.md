@@ -57,6 +57,58 @@ $ npm run test:e2e
 $ npm run test:cov
 ```
 
+## Payment simulation
+
+`POST /bookings/:id/pay` is a **simulation only**. It does not contact a payment
+provider, charge a card or create a real payment intent. The caller states the
+outcome the simulation should produce, and the API applies the matching booking
+and inventory transition.
+
+### Request
+
+```http
+POST /bookings/:id/pay
+x-user-id: <user id>
+Content-Type: application/json
+
+{ "outcome": "SUCCESS" | "FAILURE" }
+```
+
+### Behaviour
+
+| Situation | Booking | Payment | Reserved | Sold | HTTP |
+| --- | --- | --- | --- | --- | --- |
+| `SUCCESS` | `CONFIRMED` | `SUCCEEDED` | decreases | increases | 200 |
+| `FAILURE` | `PAYMENT_FAILED` | `FAILED` (`SIMULATED_FAILURE`) | decreases | unchanged | 200 |
+| Pending booking already past `expires_at` | `EXPIRED` | `FAILED` (`RESERVATION_EXPIRED`) | decreases | unchanged | 409 |
+| Already confirmed, failed, expired or cancelled | unchanged | unchanged | unchanged | unchanged | 409 |
+| Unknown booking, or another user's booking | unchanged | unchanged | unchanged | unchanged | 404 |
+| Missing/blank/oversized `x-user-id`, invalid body or non-UUID `:id` | unchanged | unchanged | unchanged | unchanged | 400 |
+| Deadlock (`1213`) | retried at most twice | | | | |
+| Lock wait timeout (`1205`) | | | | | 503 |
+
+Both simulated outcomes answer `200` with the same body as
+`GET /bookings/:id`; only allowlisted payment fields are exposed, so provider
+references and failure reasons never leave the service. Payment is not keyed by
+an idempotency key: repeating a request after a terminal transition returns
+`409` rather than replaying the response, and it cannot move inventory twice.
+
+### Transaction and time handling
+
+The booking row is locked with `SELECT ... FOR UPDATE` and is the serialization
+point for concurrent attempts. While that lock is held, the database clock is
+read with `SELECT UTC_TIMESTAMP(3)`; the returned value is reused for the expiry
+guard (`expires_at <= :dbNow` for expiry, `expires_at > :dbNow` otherwise) and
+for `paid_at` / `completed_at`. Expiry commits its inventory release and status
+changes in the transaction, and only then does the endpoint answer `409`. Every
+ticket inventory, booking status and payment status update is guarded and must
+affect exactly one row, otherwise the transaction aborts and rolls back.
+
+`timezone: 'Z'` in the TypeORM options only controls how the driver converts
+dates; it does not set the MySQL session time zone. `created_at` and `updated_at`
+come from `CURRENT_TIMESTAMP(3)` column defaults, so they follow the session time
+zone and are not guaranteed to be UTC. Expiry decisions never rely on them.
+
 ## Deployment
 
 When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.

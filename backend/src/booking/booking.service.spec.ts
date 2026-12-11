@@ -3,6 +3,7 @@ import { getRepositoryToken } from '@nestjs/typeorm';
 import {
   BadRequestException,
   ConflictException,
+  InternalServerErrorException,
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -20,10 +21,12 @@ import {
   MAX_DEADLOCK_RETRIES,
   RESERVATION_TTL_MS,
 } from './booking.service';
+import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
 import {
   MAX_QUANTITY_PER_TICKET_TYPE,
   MAX_TOTAL_QUANTITY,
 } from './dto/create-booking.dto';
+import { SimulatedPaymentOutcome } from './dto/pay-booking.dto';
 
 const VIP_ID = '11111111-1111-4111-8111-111111111111';
 const FRONT_ROW_ID = '22222222-2222-4222-8222-222222222222';
@@ -132,6 +135,12 @@ describe('BookingService', () => {
   let bookingRepository: { findOne: jest.Mock };
   let bookingItemRepository: { find: jest.Mock };
   let paymentRepository: { findOne: jest.Mock };
+  let findOneEntity: jest.Mock;
+  let findMany: jest.Mock;
+  let queryRows: jest.Mock;
+  let lockedBooking: Booking | null;
+  let paymentRows: Payment[];
+  let bookingItemRows: BookingItem[];
   let findOneTicketType: jest.Mock;
   let insertBooking: jest.Mock;
   let insertBookingItems: jest.Mock;
@@ -146,6 +155,8 @@ describe('BookingService', () => {
   };
   let manager: {
     findOne: jest.Mock;
+    find: jest.Mock;
+    query: jest.Mock;
     createQueryBuilder: jest.Mock;
     getRepository: jest.Mock;
   };
@@ -193,8 +204,38 @@ describe('BookingService', () => {
       execute: jest.fn().mockResolvedValue({ affected: 1 }),
     };
 
+    lockedBooking = null;
+    paymentRows = [buildPayment()];
+    bookingItemRows = [buildBookingItem()];
+
+    findOneEntity = jest.fn(
+      (entity: unknown, options: { where: { id: string } }) => {
+        if (entity === Booking) {
+          return Promise.resolve(lockedBooking);
+        }
+
+        return findOneTicketType(entity, options);
+      },
+    );
+    findMany = jest.fn((entity: unknown) => {
+      if (entity === Payment) {
+        return Promise.resolve(paymentRows);
+      }
+
+      if (entity === BookingItem) {
+        return Promise.resolve(bookingItemRows);
+      }
+
+      throw new Error('Unexpected find request.');
+    });
+    queryRows = jest
+      .fn()
+      .mockResolvedValue([{ expired: 0, db_now: '2026-01-01 00:10:00.000' }]);
+
     manager = {
-      findOne: findOneTicketType,
+      findOne: findOneEntity,
+      find: findMany,
+      query: queryRows,
       createQueryBuilder: jest.fn().mockReturnValue(updateBuilder),
       getRepository: jest.fn((entity: unknown) => {
         if (entity === Booking) {
@@ -828,6 +869,304 @@ describe('BookingService', () => {
       expect(insertBookingItems).not.toHaveBeenCalled();
       expect(insertPayment).not.toHaveBeenCalled();
       expect(updateBuilder.execute).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('payForBooking', () => {
+    const BOOKING_ID = '99999999-9999-4999-8999-999999999999';
+    const DB_NOW = '2026-01-01 00:10:00.000';
+    const RETRIEVAL = { id: BOOKING_ID } as BookingDetailResponseDto;
+    let getBookingForUser: jest.SpyInstance;
+
+    function pay(outcome = SimulatedPaymentOutcome.SUCCESS) {
+      return service.payForBooking({
+        userId: 'user-1',
+        bookingId: BOOKING_ID,
+        outcome,
+      });
+    }
+
+    function recordedPredicates(): string[] {
+      return updateBuilder.andWhere.mock.calls.map((call) => call[0] as string);
+    }
+
+    beforeEach(() => {
+      lockedBooking = buildBooking();
+      paymentRows = [buildPayment()];
+      bookingItemRows = [buildBookingItem({ quantity: 2 })];
+      queryRows.mockResolvedValue([{ expired: 0, db_now: DB_NOW }]);
+      getBookingForUser = jest
+        .spyOn(service, 'getBookingForUser')
+        .mockResolvedValue(RETRIEVAL);
+    });
+
+    afterEach(() => {
+      getBookingForUser.mockRestore();
+    });
+
+    it('locks the booking, sells the reservation and settles the payment', async () => {
+      await expect(pay()).resolves.toBe(RETRIEVAL);
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(findOneEntity).toHaveBeenCalledWith(Booking, {
+        where: { id: BOOKING_ID, userId: 'user-1' },
+        lock: { mode: 'pessimistic_write' },
+      });
+      expect(queryRows).toHaveBeenCalledWith(
+        expect.stringContaining('UTC_TIMESTAMP(3)'),
+        [BOOKING_ID],
+      );
+      expect(updateBuilder.update.mock.calls).toEqual([
+        [TicketType],
+        [Booking],
+        [Payment],
+      ]);
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(1, {
+        reservedQuantity: expect.any(Function),
+        soldQuantity: expect.any(Function),
+      });
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(2, {
+        status: BookingStatus.CONFIRMED,
+        paidAt: expect.any(Function),
+      });
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(3, {
+        status: PaymentStatus.SUCCEEDED,
+        failureReason: null,
+        completedAt: expect.any(Function),
+      });
+      expect(updateBuilder.setParameter).toHaveBeenCalledWith('dbNow', DB_NOW);
+      expect(updateBuilder.setParameter).toHaveBeenCalledWith('quantity', 2);
+      expect(updateBuilder.execute).toHaveBeenCalledTimes(3);
+      expect(JSON.stringify(updateBuilder.set.mock.calls)).not.toContain(
+        'providerReference',
+      );
+      expect(getBookingForUser).toHaveBeenCalledWith('user-1', BOOKING_ID);
+    });
+
+    it('reads the pending payment before releasing any inventory', async () => {
+      await pay();
+
+      expect(findMany).toHaveBeenCalledWith(Payment, {
+        where: { bookingId: BOOKING_ID },
+      });
+      expect(findMany.mock.invocationCallOrder[0]).toBeLessThan(
+        updateBuilder.execute.mock.invocationCallOrder[0],
+      );
+      expect(findOneEntity.mock.invocationCallOrder[0]).toBeLessThan(
+        queryRows.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('marks a simulated failure without increasing sold quantity', async () => {
+      await expect(pay(SimulatedPaymentOutcome.FAILURE)).resolves.toBe(
+        RETRIEVAL,
+      );
+
+      expect(updateBuilder.update.mock.calls).toEqual([
+        [TicketType],
+        [Booking],
+        [Payment],
+      ]);
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(1, {
+        reservedQuantity: expect.any(Function),
+      });
+      expect(updateBuilder.set.mock.calls[0][0]).not.toHaveProperty(
+        'soldQuantity',
+      );
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(2, {
+        status: BookingStatus.PAYMENT_FAILED,
+      });
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(3, {
+        status: PaymentStatus.FAILED,
+        failureReason: 'SIMULATED_FAILURE',
+        completedAt: expect.any(Function),
+      });
+      expect(recordedPredicates()).toContain('expires_at > :dbNow');
+    });
+
+    it('expires the booking inside the transaction, commits, then answers 409', async () => {
+      queryRows.mockResolvedValue([{ expired: 1, db_now: DB_NOW }]);
+      let committed = false;
+
+      dataSource.transaction.mockImplementation(
+        async (callback: (m: unknown) => unknown) => {
+          const result = await callback(manager);
+          committed = true;
+
+          return result;
+        },
+      );
+
+      await expect(pay()).rejects.toMatchObject({
+        status: 409,
+        message: `Booking "${BOOKING_ID}" has expired and can no longer be paid.`,
+      });
+
+      expect(committed).toBe(true);
+      expect(updateBuilder.update.mock.calls).toEqual([
+        [TicketType],
+        [Booking],
+        [Payment],
+      ]);
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(1, {
+        reservedQuantity: expect.any(Function),
+      });
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(2, {
+        status: BookingStatus.EXPIRED,
+      });
+      expect(updateBuilder.set).toHaveBeenNthCalledWith(3, {
+        status: PaymentStatus.FAILED,
+        failureReason: 'RESERVATION_EXPIRED',
+        completedAt: expect.any(Function),
+      });
+      expect(updateBuilder.execute).toHaveBeenCalledTimes(3);
+      expect(recordedPredicates()).toContain('expires_at <= :dbNow');
+      expect(recordedPredicates().join(' ')).not.toContain('UTC_TIMESTAMP(3)');
+      expect(getBookingForUser).not.toHaveBeenCalled();
+    });
+
+    it('aborts without inventory changes when the payment row is missing', async () => {
+      paymentRows = [];
+
+      await expect(pay()).rejects.toBeInstanceOf(InternalServerErrorException);
+      expect(updateBuilder.execute).not.toHaveBeenCalled();
+    });
+
+    it('aborts without inventory changes when the payment is not pending', async () => {
+      paymentRows = [buildPayment({ status: PaymentStatus.SUCCEEDED })];
+
+      await expect(pay()).rejects.toBeInstanceOf(InternalServerErrorException);
+      expect(updateBuilder.execute).not.toHaveBeenCalled();
+    });
+
+    it('aborts the transaction when a guarded inventory write changes no row', async () => {
+      updateBuilder.execute.mockResolvedValueOnce({ affected: 0 });
+
+      await expect(pay()).rejects.toBeInstanceOf(InternalServerErrorException);
+      expect(updateBuilder.execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('aborts the transaction when the guarded booking write changes no row', async () => {
+      updateBuilder.execute
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 0 });
+
+      await expect(pay()).rejects.toBeInstanceOf(InternalServerErrorException);
+      expect(updateBuilder.execute).toHaveBeenCalledTimes(2);
+    });
+
+    it('aborts the transaction when the guarded payment write changes no row', async () => {
+      updateBuilder.execute
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 1 })
+        .mockResolvedValueOnce({ affected: 0 });
+
+      await expect(pay()).rejects.toBeInstanceOf(InternalServerErrorException);
+      expect(updateBuilder.execute).toHaveBeenCalledTimes(3);
+    });
+
+    it('returns 404 for an unknown or foreign booking without writing', async () => {
+      lockedBooking = null;
+
+      await expect(pay()).rejects.toMatchObject({
+        status: 404,
+        message: `Booking "${BOOKING_ID}" was not found.`,
+      });
+
+      expect(queryRows).not.toHaveBeenCalled();
+      expect(updateBuilder.execute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [BookingStatus.CONFIRMED, 'has already been paid'],
+      [
+        BookingStatus.PAYMENT_FAILED,
+        'has already failed payment and cannot be paid again',
+      ],
+      [BookingStatus.EXPIRED, 'has expired and can no longer be paid'],
+      [BookingStatus.CANCELLED, 'was cancelled'],
+    ])('returns 409 for a %s booking without writing', async (status, text) => {
+      lockedBooking = buildBooking({ status });
+
+      await expect(pay()).rejects.toMatchObject({
+        status: 409,
+        message: `Booking "${BOOKING_ID}" ${text}.`,
+      });
+
+      expect(queryRows).not.toHaveBeenCalled();
+      expect(updateBuilder.execute).not.toHaveBeenCalled();
+    });
+
+    it('never consults the Node clock for the expiry decision', async () => {
+      const nowSpy = jest.spyOn(Date, 'now');
+
+      try {
+        await pay();
+      } finally {
+        expect(nowSpy).not.toHaveBeenCalled();
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('locks ticket types in ascending ID order', async () => {
+      bookingItemRows = [
+        buildBookingItem({
+          id: '55555555-5555-4555-8555-555555555555',
+          ticketTypeId: GA_ID,
+          quantity: 1,
+        }),
+        buildBookingItem({ ticketTypeId: VIP_ID, quantity: 2 }),
+      ];
+
+      await pay();
+
+      expect(
+        findOneTicketType.mock.calls.map(
+          (call) => (call[1] as { where: { id: string } }).where.id,
+        ),
+      ).toEqual([VIP_ID, GA_ID]);
+      expect(updateBuilder.execute).toHaveBeenCalledTimes(4);
+    });
+
+    it('replays the whole transaction on a deadlock and then pays', async () => {
+      dataSource.transaction.mockRejectedValueOnce(DEADLOCK_ERROR);
+
+      await expect(pay()).resolves.toBe(RETRIEVAL);
+      expect(dataSource.transaction).toHaveBeenCalledTimes(2);
+    });
+
+    it('commits an expired result from the retried attempt before answering 409', async () => {
+      queryRows.mockResolvedValue([{ expired: 1, db_now: DB_NOW }]);
+      let committed = 0;
+
+      dataSource.transaction
+        .mockRejectedValueOnce(DEADLOCK_ERROR)
+        .mockImplementationOnce(async (callback: (m: unknown) => unknown) => {
+          const result = await callback(manager);
+          committed += 1;
+
+          return result;
+        });
+
+      await expect(pay()).rejects.toBeInstanceOf(ConflictException);
+      expect(dataSource.transaction).toHaveBeenCalledTimes(2);
+      expect(committed).toBe(1);
+    });
+
+    it('gives up after two deadlock retries', async () => {
+      dataSource.transaction.mockRejectedValue(DEADLOCK_ERROR);
+
+      await expect(pay()).rejects.toBe(DEADLOCK_ERROR);
+      expect(dataSource.transaction).toHaveBeenCalledTimes(
+        MAX_DEADLOCK_RETRIES + 1,
+      );
+    });
+
+    it('answers 503 on a lock wait timeout without retrying', async () => {
+      dataSource.transaction.mockRejectedValue(LOCK_WAIT_TIMEOUT_ERROR);
+
+      await expect(pay()).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
     });
   });
 });
