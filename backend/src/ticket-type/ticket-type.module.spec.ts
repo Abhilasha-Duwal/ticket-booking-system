@@ -52,4 +52,13 @@ describe('TicketTypeModule', () => {
     expect(controllers).toEqual([TicketTypeController]);
     expect(providers).toEqual([TicketTypeService]);
   });
+
+  it('exports the TypeOrm feature module for other modules', () => {
+    const exports = (Reflect.getMetadata(
+      MODULE_METADATA.EXPORTS,
+      TicketTypeModule,
+    ) ?? []) as unknown[];
+
+    expect(exports).toEqual([TypeOrmModule]);
+  });
 });

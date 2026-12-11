@@ -88,6 +88,14 @@ describe('createTypeOrmOptions', () => {
     );
   });
 
+  it('reads and writes datetimes as UTC', () => {
+    const { configService } = createConfigService();
+
+    expect(createTypeOrmOptions(configService)).toMatchObject({
+      timezone: 'Z',
+    });
+  });
+
   it('sets the connect timeout to 10000 milliseconds', () => {
     const { configService } = createConfigService({ connectTimeout: 1 });
 

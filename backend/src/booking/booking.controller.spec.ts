@@ -1,0 +1,127 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { BadRequestException } from '@nestjs/common';
+import type { Response } from 'express';
+import { BookingStatus } from '../entities';
+import { BookingController } from './booking.controller';
+import { BookingService } from './booking.service';
+import { BookingResponseDto } from './dto/booking-response.dto';
+
+const VIP_ID = '11111111-1111-4111-8111-111111111111';
+const IDEMPOTENCY_KEY = '2f6a2f0e-8f0e-4a43-9a51-2a4c3f39b1f0';
+
+function buildBookingResponse(): BookingResponseDto {
+  return {
+    id: '99999999-9999-4999-8999-999999999999',
+    userId: 'user-1',
+    status: BookingStatus.PENDING_PAYMENT,
+    totalAmount: '100.00',
+    currency: 'USD',
+    expiresAt: new Date('2026-01-01T00:10:00.000Z'),
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    items: [
+      {
+        ticketTypeId: VIP_ID,
+        ticketTypeName: 'VIP',
+        unitPrice: '100.00',
+        quantity: 1,
+        lineTotal: '100.00',
+      },
+    ],
+  };
+}
+
+describe('BookingController', () => {
+  let controller: BookingController;
+  const bookingService = { createBooking: jest.fn() };
+  let response: { status: jest.Mock };
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+
+    const module: TestingModule = await Test.createTestingModule({
+      controllers: [BookingController],
+      providers: [{ provide: BookingService, useValue: bookingService }],
+    }).compile();
+
+    controller = module.get<BookingController>(BookingController);
+    response = { status: jest.fn() };
+  });
+
+  function createRequest(
+    overrides: {
+      userId?: string | undefined;
+      idempotencyKey?: string | undefined;
+      body?: { items: Array<{ ticketTypeId: string; quantity: number }> };
+    } = {},
+  ) {
+    return controller.create(
+      'userId' in overrides ? overrides.userId : 'user-1',
+      'idempotencyKey' in overrides
+        ? overrides.idempotencyKey
+        : IDEMPOTENCY_KEY,
+      overrides.body ?? { items: [{ ticketTypeId: VIP_ID, quantity: 1 }] },
+      response as unknown as Response,
+    );
+  }
+
+  it('responds with 201 when a booking is created', async () => {
+    const booking = buildBookingResponse();
+    bookingService.createBooking.mockResolvedValue({ booking, created: true });
+
+    await expect(createRequest()).resolves.toBe(booking);
+    expect(bookingService.createBooking).toHaveBeenCalledWith({
+      userId: 'user-1',
+      idempotencyKey: IDEMPOTENCY_KEY,
+      items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+    });
+    expect(response.status).toHaveBeenCalledWith(201);
+  });
+
+  it('responds with 200 when an idempotent request is replayed', async () => {
+    const booking = buildBookingResponse();
+    bookingService.createBooking.mockResolvedValue({ booking, created: false });
+
+    await expect(createRequest()).resolves.toBe(booking);
+    expect(response.status).toHaveBeenCalledWith(200);
+  });
+
+  it('requires the x-user-id header', async () => {
+    await expect(createRequest({ userId: undefined })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    await expect(createRequest({ userId: '   ' })).rejects.toThrow(
+      'Header "x-user-id" is required.',
+    );
+    expect(bookingService.createBooking).not.toHaveBeenCalled();
+  });
+
+  it('requires the Idempotency-Key header', async () => {
+    await expect(createRequest({ idempotencyKey: undefined })).rejects.toThrow(
+      'Header "Idempotency-Key" is required.',
+    );
+    expect(bookingService.createBooking).not.toHaveBeenCalled();
+  });
+
+  it('rejects headers longer than the stored column allows', async () => {
+    await expect(createRequest({ userId: 'u'.repeat(65) })).rejects.toThrow(
+      'Header "x-user-id" must be at most 64 characters.',
+    );
+    await expect(
+      createRequest({ idempotencyKey: 'k'.repeat(65) }),
+    ).rejects.toThrow(
+      'Header "Idempotency-Key" must be at most 64 characters.',
+    );
+    expect(bookingService.createBooking).not.toHaveBeenCalled();
+  });
+
+  it('trims header values before calling the service', async () => {
+    const booking = buildBookingResponse();
+    bookingService.createBooking.mockResolvedValue({ booking, created: true });
+
+    await createRequest({ userId: ' user-1 ', idempotencyKey: ' key-1 ' });
+
+    expect(bookingService.createBooking).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: 'user-1', idempotencyKey: 'key-1' }),
+    );
+  });
+});

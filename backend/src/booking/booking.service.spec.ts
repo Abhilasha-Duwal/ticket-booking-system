@@ -1,0 +1,644 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { getRepositoryToken } from '@nestjs/typeorm';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import {
+  Booking,
+  BookingItem,
+  BookingStatus,
+  Payment,
+  PaymentStatus,
+  TicketType,
+} from '../entities';
+import {
+  BookingService,
+  MAX_DEADLOCK_RETRIES,
+  RESERVATION_TTL_MS,
+} from './booking.service';
+import {
+  MAX_QUANTITY_PER_TICKET_TYPE,
+  MAX_TOTAL_QUANTITY,
+} from './dto/create-booking.dto';
+
+const VIP_ID = '11111111-1111-4111-8111-111111111111';
+const FRONT_ROW_ID = '22222222-2222-4222-8222-222222222222';
+const GA_ID = '33333333-3333-4333-8333-333333333333';
+
+function buildTicketType(overrides: Partial<TicketType> = {}): TicketType {
+  return {
+    id: VIP_ID,
+    code: 'VIP',
+    name: 'VIP',
+    price: '100.00',
+    totalQuantity: 100,
+    reservedQuantity: 0,
+    soldQuantity: 0,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+    bookingItems: [],
+    ...overrides,
+  };
+}
+
+function buildBooking(overrides: Partial<Booking> = {}): Booking {
+  return {
+    id: '99999999-9999-4999-8999-999999999999',
+    userId: 'user-1',
+    idempotencyKey: 'key-1',
+    status: BookingStatus.PENDING_PAYMENT,
+    totalAmount: '200.00',
+    currency: 'USD',
+    expiresAt: new Date('2026-01-01T00:10:00.000Z'),
+    paidAt: null,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+    items: [],
+    payment: null,
+    ...overrides,
+  };
+}
+
+function buildBookingItem(overrides: Partial<BookingItem> = {}): BookingItem {
+  return {
+    id: '88888888-8888-4888-8888-888888888888',
+    bookingId: '99999999-9999-4999-8999-999999999999',
+    ticketTypeId: VIP_ID,
+    ticketTypeNameSnapshot: 'VIP',
+    unitPriceSnapshot: '100.00',
+    quantity: 2,
+    lineTotal: '200.00',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    booking: undefined as unknown as Booking,
+    ticketType: undefined as unknown as TicketType,
+    ...overrides,
+  };
+}
+
+function mysqlError(errno: number, code: string, message: string): Error {
+  return Object.assign(new Error(message), {
+    errno,
+    code,
+    sqlMessage: message,
+  });
+}
+
+const DEADLOCK_ERROR = mysqlError(
+  1213,
+  'ER_LOCK_DEADLOCK',
+  'Deadlock found when trying to get lock; try restarting transaction',
+);
+const LOCK_WAIT_TIMEOUT_ERROR = mysqlError(
+  1205,
+  'ER_LOCK_WAIT_TIMEOUT',
+  'Lock wait timeout exceeded; try restarting transaction',
+);
+const IDEMPOTENCY_DUPLICATE_ERROR = mysqlError(
+  1062,
+  'ER_DUP_ENTRY',
+  "Duplicate entry 'user-1-key-1' for key 'bookings.uq_bookings_user_idempotency'",
+);
+const UNRELATED_DUPLICATE_ERROR = mysqlError(
+  1062,
+  'ER_DUP_ENTRY',
+  "Duplicate entry '99999999-9999-4999-8999-999999999999' for key 'bookings.PRIMARY'",
+);
+
+describe('BookingService', () => {
+  let service: BookingService;
+  let dataSource: { transaction: jest.Mock };
+  let bookingRepository: { findOne: jest.Mock };
+  let bookingItemRepository: { find: jest.Mock };
+  let findOneTicketType: jest.Mock;
+  let insertBooking: jest.Mock;
+  let insertBookingItems: jest.Mock;
+  let insertPayment: jest.Mock;
+  let updateBuilder: {
+    update: jest.Mock;
+    set: jest.Mock;
+    where: jest.Mock;
+    andWhere: jest.Mock;
+    setParameter: jest.Mock;
+    execute: jest.Mock;
+  };
+  let manager: {
+    findOne: jest.Mock;
+    createQueryBuilder: jest.Mock;
+    getRepository: jest.Mock;
+  };
+
+  function ticketTypeById(id: string): TicketType | null {
+    switch (id) {
+      case VIP_ID:
+        return buildTicketType();
+      case FRONT_ROW_ID:
+        return buildTicketType({
+          id: FRONT_ROW_ID,
+          code: 'FRONT_ROW',
+          name: 'Front Row',
+          price: '50.00',
+          totalQuantity: 200,
+        });
+      case GA_ID:
+        return buildTicketType({
+          id: GA_ID,
+          code: 'GA',
+          name: 'General Admission',
+          price: '10.00',
+          totalQuantity: 500,
+        });
+      default:
+        return null;
+    }
+  }
+
+  beforeEach(async () => {
+    insertBooking = jest.fn().mockResolvedValue(undefined);
+    insertBookingItems = jest.fn().mockResolvedValue(undefined);
+    insertPayment = jest.fn().mockResolvedValue(undefined);
+    findOneTicketType = jest.fn(
+      (_entity: unknown, options: { where: { id: string } }) =>
+        Promise.resolve(ticketTypeById(options.where.id)),
+    );
+
+    updateBuilder = {
+      update: jest.fn().mockReturnThis(),
+      set: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn().mockReturnThis(),
+      setParameter: jest.fn().mockReturnThis(),
+      execute: jest.fn().mockResolvedValue({ affected: 1 }),
+    };
+
+    manager = {
+      findOne: findOneTicketType,
+      createQueryBuilder: jest.fn().mockReturnValue(updateBuilder),
+      getRepository: jest.fn((entity: unknown) => {
+        if (entity === Booking) {
+          return { insert: insertBooking };
+        }
+
+        if (entity === BookingItem) {
+          return { insert: insertBookingItems };
+        }
+
+        if (entity === Payment) {
+          return { insert: insertPayment };
+        }
+
+        throw new Error('Unexpected repository request.');
+      }),
+    };
+
+    dataSource = {
+      transaction: jest.fn(async (callback: (m: unknown) => unknown) =>
+        callback(manager),
+      ),
+    };
+    bookingRepository = { findOne: jest.fn().mockResolvedValue(null) };
+    bookingItemRepository = { find: jest.fn().mockResolvedValue([]) };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        BookingService,
+        { provide: DataSource, useValue: dataSource },
+        {
+          provide: getRepositoryToken(Booking),
+          useValue: bookingRepository,
+        },
+        {
+          provide: getRepositoryToken(BookingItem),
+          useValue: bookingItemRepository,
+        },
+      ],
+    }).compile();
+
+    service = module.get<BookingService>(BookingService);
+  });
+
+  it('creates a pending booking, reservation and pending payment in one transaction', async () => {
+    const result = await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [
+        { ticketTypeId: GA_ID, quantity: 1 },
+        { ticketTypeId: VIP_ID, quantity: 2 },
+      ],
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.booking).toMatchObject({
+      userId: 'user-1',
+      status: BookingStatus.PENDING_PAYMENT,
+      totalAmount: '210.00',
+      currency: 'USD',
+      items: [
+        {
+          ticketTypeId: VIP_ID,
+          ticketTypeName: 'VIP',
+          unitPrice: '100.00',
+          quantity: 2,
+          lineTotal: '200.00',
+        },
+        {
+          ticketTypeId: GA_ID,
+          ticketTypeName: 'General Admission',
+          unitPrice: '10.00',
+          quantity: 1,
+          lineTotal: '10.00',
+        },
+      ],
+    });
+    expect(
+      result.booking.expiresAt.getTime() - result.booking.createdAt.getTime(),
+    ).toBe(RESERVATION_TTL_MS);
+
+    expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    expect(insertBooking).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: result.booking.id,
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        status: BookingStatus.PENDING_PAYMENT,
+        totalAmount: '210.00',
+        currency: 'USD',
+        paidAt: null,
+      }),
+    );
+    expect(insertBookingItems).toHaveBeenCalledWith([
+      expect.objectContaining({
+        bookingId: result.booking.id,
+        ticketTypeId: VIP_ID,
+        ticketTypeNameSnapshot: 'VIP',
+        unitPriceSnapshot: '100.00',
+        quantity: 2,
+        lineTotal: '200.00',
+      }),
+      expect.objectContaining({
+        bookingId: result.booking.id,
+        ticketTypeId: GA_ID,
+        unitPriceSnapshot: '10.00',
+        quantity: 1,
+        lineTotal: '10.00',
+      }),
+    ]);
+
+    expect(insertPayment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        bookingId: result.booking.id,
+        amount: '210.00',
+        currency: 'USD',
+        status: PaymentStatus.PENDING,
+        providerReference: null,
+        failureReason: null,
+        completedAt: null,
+        attemptedAt: expect.any(Date),
+      }),
+    );
+
+    expect(updateBuilder.execute).toHaveBeenCalledTimes(2);
+    expect(updateBuilder.update).toHaveBeenCalledWith(TicketType);
+    expect(updateBuilder.set).toHaveBeenCalledWith({
+      reservedQuantity: expect.any(Function),
+    });
+    expect(updateBuilder.andWhere).toHaveBeenCalledWith(
+      'reserved_quantity + sold_quantity + :quantity <= total_quantity',
+    );
+    expect(updateBuilder.setParameter).toHaveBeenCalledWith('quantity', 2);
+    expect(updateBuilder.setParameter).toHaveBeenCalledWith('quantity', 1);
+  });
+
+  it('locks ticket type rows individually in ascending ID order', async () => {
+    await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [
+        { ticketTypeId: GA_ID, quantity: 1 },
+        { ticketTypeId: VIP_ID, quantity: 1 },
+      ],
+    });
+
+    expect(findOneTicketType).toHaveBeenCalledTimes(2);
+    expect(findOneTicketType.mock.calls.map((call) => call[1])).toEqual([
+      { where: { id: VIP_ID }, lock: { mode: 'pessimistic_write' } },
+      { where: { id: GA_ID }, lock: { mode: 'pessimistic_write' } },
+    ]);
+  });
+
+  it('replays a matching idempotent request without a transaction', async () => {
+    bookingRepository.findOne.mockResolvedValue(buildBooking());
+    bookingItemRepository.find.mockResolvedValue([
+      buildBookingItem({ ticketTypeId: VIP_ID, quantity: 2 }),
+    ]);
+
+    const result = await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [{ ticketTypeId: VIP_ID, quantity: 2 }],
+    });
+
+    expect(result.created).toBe(false);
+    expect(result.booking.id).toBe('99999999-9999-4999-8999-999999999999');
+    expect(result.booking.items).toEqual([
+      {
+        ticketTypeId: VIP_ID,
+        ticketTypeName: 'VIP',
+        unitPrice: '100.00',
+        quantity: 2,
+        lineTotal: '200.00',
+      },
+    ]);
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+    expect(bookingRepository.findOne).toHaveBeenCalledWith({
+      where: { userId: 'user-1', idempotencyKey: 'key-1' },
+    });
+  });
+
+  it('matches a replayed payload independent of item order', async () => {
+    bookingRepository.findOne.mockResolvedValue(buildBooking());
+    bookingItemRepository.find.mockResolvedValue([
+      buildBookingItem({ ticketTypeId: VIP_ID, quantity: 2 }),
+      buildBookingItem({
+        id: '77777777-7777-4777-8777-777777777777',
+        ticketTypeId: GA_ID,
+        ticketTypeNameSnapshot: 'General Admission',
+        unitPriceSnapshot: '10.00',
+        quantity: 1,
+        lineTotal: '10.00',
+      }),
+    ]);
+
+    const result = await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [
+        { ticketTypeId: GA_ID, quantity: 1 },
+        { ticketTypeId: VIP_ID, quantity: 2 },
+      ],
+    });
+
+    expect(result.created).toBe(false);
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('rejects the same idempotency key with a different payload', async () => {
+    bookingRepository.findOne.mockResolvedValue(buildBooking());
+    bookingItemRepository.find.mockResolvedValue([
+      buildBookingItem({ ticketTypeId: VIP_ID, quantity: 2 }),
+    ]);
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 3 }],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('replays the winning booking when the idempotency constraint rejects a concurrent insert', async () => {
+    dataSource.transaction.mockRejectedValue(IDEMPOTENCY_DUPLICATE_ERROR);
+    bookingRepository.findOne
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(buildBooking());
+    bookingItemRepository.find.mockResolvedValue([
+      buildBookingItem({ ticketTypeId: VIP_ID, quantity: 2 }),
+    ]);
+
+    const result = await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [{ ticketTypeId: VIP_ID, quantity: 2 }],
+    });
+
+    expect(result.created).toBe(false);
+    expect(result.booking.id).toBe('99999999-9999-4999-8999-999999999999');
+    expect(bookingRepository.findOne).toHaveBeenCalledTimes(2);
+  });
+
+  it('returns 409 when a concurrent request used the key with another payload', async () => {
+    dataSource.transaction.mockRejectedValue(IDEMPOTENCY_DUPLICATE_ERROR);
+    bookingRepository.findOne
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(buildBooking());
+    bookingItemRepository.find.mockResolvedValue([
+      buildBookingItem({ ticketTypeId: VIP_ID, quantity: 2 }),
+    ]);
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('never treats an unrelated duplicate-key error as a replay', async () => {
+    dataSource.transaction.mockRejectedValue(UNRELATED_DUPLICATE_ERROR);
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toBe(UNRELATED_DUPLICATE_ERROR);
+
+    expect(bookingRepository.findOne).toHaveBeenCalledTimes(1);
+    expect(insertPayment).not.toHaveBeenCalled();
+  });
+
+  it('rejects duplicate ticket types in the request before touching the database', async () => {
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [
+          { ticketTypeId: VIP_ID, quantity: 1 },
+          { ticketTypeId: VIP_ID.toUpperCase(), quantity: 2 },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(bookingRepository.findOne).not.toHaveBeenCalled();
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -1, MAX_QUANTITY_PER_TICKET_TYPE + 1, 1.5])(
+    'rejects a per-ticket-type quantity of %p at the service level',
+    async (quantity) => {
+      await expect(
+        service.createBooking({
+          userId: 'user-1',
+          idempotencyKey: 'key-1',
+          items: [{ ticketTypeId: VIP_ID, quantity }],
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      expect(bookingRepository.findOne).not.toHaveBeenCalled();
+      expect(dataSource.transaction).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects a multi-tier request above the total ticket limit', async () => {
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [
+          { ticketTypeId: VIP_ID, quantity: 10 },
+          { ticketTypeId: FRONT_ROW_ID, quantity: 10 },
+          { ticketTypeId: GA_ID, quantity: 1 },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(dataSource.transaction).not.toHaveBeenCalled();
+  });
+
+  it('accepts a request exactly at the total ticket limit', async () => {
+    const result = await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [
+        { ticketTypeId: VIP_ID, quantity: 10 },
+        { ticketTypeId: GA_ID, quantity: 10 },
+      ],
+    });
+
+    expect(result.created).toBe(true);
+    expect(result.booking.items).toHaveLength(2);
+    expect(MAX_TOTAL_QUANTITY).toBe(20);
+  });
+
+  it('rejects unknown ticket types', async () => {
+    findOneTicketType.mockResolvedValue(null);
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(insertBooking).not.toHaveBeenCalled();
+  });
+
+  it('rejects requests that exceed the available inventory', async () => {
+    findOneTicketType.mockResolvedValue(
+      buildTicketType({
+        totalQuantity: 5,
+        reservedQuantity: 3,
+        soldQuantity: 1,
+      }),
+    );
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 2 }],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+    expect(insertBooking).not.toHaveBeenCalled();
+    expect(updateBuilder.execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects the booking when the guarded inventory update changes no row', async () => {
+    updateBuilder.execute.mockResolvedValue({ affected: 0 });
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toBeInstanceOf(ConflictException);
+
+    expect(insertBooking).toHaveBeenCalledTimes(1);
+    expect(insertPayment).not.toHaveBeenCalled();
+  });
+
+  it('rejects a total that does not fit in decimal(10,2)', async () => {
+    findOneTicketType.mockResolvedValue(
+      buildTicketType({ price: '99999999.99' }),
+    );
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 10 }],
+      }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    expect(insertBooking).not.toHaveBeenCalled();
+  });
+
+  it('propagates a payment insert failure instead of reporting success', async () => {
+    insertPayment.mockRejectedValue(new Error('payment insert failed'));
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toThrow('payment insert failed');
+  });
+
+  it('retries the whole transaction twice on deadlock before succeeding', async () => {
+    dataSource.transaction
+      .mockRejectedValueOnce(DEADLOCK_ERROR)
+      .mockRejectedValueOnce(DEADLOCK_ERROR)
+      .mockImplementationOnce(async (callback: (m: unknown) => unknown) =>
+        callback(manager),
+      );
+
+    const result = await service.createBooking({
+      userId: 'user-1',
+      idempotencyKey: 'key-1',
+      items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+    });
+
+    expect(result.created).toBe(true);
+    expect(dataSource.transaction).toHaveBeenCalledTimes(
+      MAX_DEADLOCK_RETRIES + 1,
+    );
+  });
+
+  it('gives up after two deadlock retries', async () => {
+    dataSource.transaction.mockRejectedValue(DEADLOCK_ERROR);
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toBe(DEADLOCK_ERROR);
+    expect(dataSource.transaction).toHaveBeenCalledTimes(
+      MAX_DEADLOCK_RETRIES + 1,
+    );
+  });
+
+  it('does not retry lock wait timeouts and performs one final lookup', async () => {
+    dataSource.transaction.mockRejectedValue(LOCK_WAIT_TIMEOUT_ERROR);
+
+    await expect(
+      service.createBooking({
+        userId: 'user-1',
+        idempotencyKey: 'key-1',
+        items: [{ ticketTypeId: VIP_ID, quantity: 1 }],
+      }),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+
+    expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+    expect(bookingRepository.findOne).toHaveBeenCalledTimes(2);
+  });
+});

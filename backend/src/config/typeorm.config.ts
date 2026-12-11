@@ -18,5 +18,6 @@ export function createTypeOrmOptions(
     autoLoadEntities: true,
     synchronize: false,
     connectTimeout: 10000,
+    timezone: 'Z',
   };
 }

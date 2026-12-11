@@ -57,5 +57,6 @@ export const AppDataSource = new DataSource({
   namingStrategy: new DatabaseNamingStrategy(),
   synchronize: false,
   connectTimeout: 10000,
+  timezone: 'Z',
   migrations: [path.join(__dirname, '../migrations/*{.ts,.js}')],
 });

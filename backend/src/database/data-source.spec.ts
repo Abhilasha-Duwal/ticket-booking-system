@@ -28,6 +28,7 @@ describe('TypeORM CLI data source', () => {
       database: 'ticket_booking',
       synchronize: false,
       connectTimeout: 10000,
+      timezone: 'Z',
     });
     expect(
       (AppDataSource.options.entities as Array<{ name: string }>).map(

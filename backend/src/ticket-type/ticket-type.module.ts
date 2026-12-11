@@ -8,5 +8,6 @@ import { TicketTypeService } from './ticket-type.service';
   imports: [TypeOrmModule.forFeature([TicketType])],
   controllers: [TicketTypeController],
   providers: [TicketTypeService],
+  exports: [TypeOrmModule],
 })
 export class TicketTypeModule {}
