@@ -14,6 +14,7 @@ import { createTypeOrmOptions } from './config/typeorm.config';
       validate: validateEnvironment,
     }),
     TypeOrmModule.forRootAsync({
+      imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: createTypeOrmOptions,
     }),

@@ -97,4 +97,13 @@ describe('validateEnvironment', () => {
       validateEnvironment({ ...validConfig, DB_PASSWORD: 1234 }),
     ).toThrow('DB_PASSWORD must be a string');
   });
+
+  it('preserves leading and trailing spaces in DB_PASSWORD', () => {
+    const result = validateEnvironment({
+      ...validConfig,
+      DB_PASSWORD: '  secret with spaces  ',
+    });
+
+    expect(result.DB_PASSWORD).toBe('  secret with spaces  ');
+  });
 });
