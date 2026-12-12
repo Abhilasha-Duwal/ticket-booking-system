@@ -19,5 +19,8 @@ export function createTypeOrmOptions(
     synchronize: false,
     connectTimeout: 10000,
     timezone: 'Z',
+    extra: {
+      allowPublicKeyRetrieval: true,
+    },
   };
 }
