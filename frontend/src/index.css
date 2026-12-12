@@ -1,0 +1,85 @@
+
+/* My Bookings Page */
+.bookings-page {
+  min-height: 65vh;
+  padding: 65px 8%;
+  background: #F8F3EF;
+}
+
+.bookings-header {
+  text-align: center;
+  margin-bottom: 40px;
+}
+
+.bookings-header h1 {
+  margin: 15px 0;
+  color: #48232F;
+  font-size: 36px;
+  font-weight: 700;
+  letter-spacing: normal;
+}
+
+.bookings-header > p:last-child {
+  color: #796970;
+  font-size: 15px;
+}
+
+.bookings-content {
+  max-width: 850px;
+  margin: 0 auto;
+}
+
+.empty-bookings {
+  padding: 55px 30px;
+  background: #FFFCF9;
+  border: 1px solid #E8D8D1;
+  border-radius: 12px;
+  text-align: center;
+  box-shadow: 0 5px 18px rgba(72, 35, 47, 0.04);
+}
+
+.empty-icon {
+  width: 65px;
+  height: 65px;
+  margin: 0 auto 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #EFE2DB;
+  color: #8B2942;
+  font-size: 32px;
+}
+
+.empty-bookings h2 {
+  margin-bottom: 12px;
+  color: #48232F;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.empty-bookings p {
+  max-width: 420px;
+  margin: 0 auto 25px;
+  color: #796970;
+  font-size: 14px;
+  line-height: 1.7;
+}
+
+.empty-bookings .primary-button {
+  display: inline-block;
+}
+
+@media (max-width: 600px) {
+  .bookings-page {
+    padding: 45px 5%;
+  }
+
+  .bookings-header h1 {
+    font-size: 29px;
+  }
+
+  .empty-bookings {
+    padding: 40px 20px;
+  }
+}

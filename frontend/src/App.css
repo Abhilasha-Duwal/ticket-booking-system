@@ -1,0 +1,317 @@
+
+/* General App */
+.app {
+  min-height: 100vh;
+  background: #F8F3EF;
+  color: #33262A;
+}
+
+/* Navbar */
+.navbar {
+  height: 72px;
+  padding: 0 8%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: #FFFFFF;
+  border-bottom: 1px solid #EADFD9;
+}
+
+.logo {
+  color: #48232F;
+  font-size: 22px;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.logo span {
+  color: #8B2942;
+}
+
+.navbar nav {
+  display: flex;
+  gap: 28px;
+}
+
+.navbar nav a {
+  color: #55434A;
+  text-decoration: none;
+  font-size: 14px;
+}
+
+.navbar nav a:hover {
+  color: #8B2942;
+}
+
+/* Hero Section */
+.hero {
+  padding: 90px 20px;
+  text-align: center;
+  background: #EFE2DB;
+}
+
+.eyebrow {
+  color: #8B2942;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+
+.hero h1 {
+  margin: 18px 0;
+  color: #48232F;
+  font-size: clamp(36px, 5vw, 54px);
+  line-height: 1.15;
+}
+
+.hero-description {
+  max-width: 480px;
+  margin: 0 auto 28px;
+  color: #68565C;
+  line-height: 1.7;
+}
+
+/* Buttons */
+.primary-button {
+  display: inline-block;
+  padding: 13px 25px;
+  border: none;
+  border-radius: 6px;
+  background: #8B2942;
+  color: #FFFFFF;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.primary-button:hover:not(:disabled) {
+  background: #702036;
+}
+
+.primary-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Ticket Section */
+.ticket-section {
+  padding: 65px 8%;
+}
+
+.section-heading {
+  margin-bottom: 35px;
+  text-align: center;
+}
+
+.section-heading h2 {
+  margin: 10px 0;
+  color: #48232F;
+  font-size: 30px;
+}
+
+.section-heading > p:last-child {
+  color: #796970;
+  font-size: 14px;
+}
+
+/* Ticket Cards */
+.ticket-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 24px;
+}
+
+.ticket-card {
+  position: relative;
+  padding: 30px;
+  background: #FFFCF9;
+  border: 1px solid #E8D8D1;
+  border-top: 4px solid #8B2942;
+  border-radius: 10px;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.ticket-card:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 8px 20px rgba(72, 35, 47, 0.08);
+}
+
+.ticket-card h3 {
+  margin: 0;
+  color: #48232F;
+  font-size: 20px;
+}
+
+.ticket-description {
+  min-height: 20px;
+  color: #796970;
+  font-size: 13px;
+}
+
+.ticket-price {
+  margin: 24px 0;
+  color: #8B2942;
+  font-size: 32px;
+  font-weight: 700;
+}
+
+/* Quantity Selector */
+.quantity-control {
+  display: flex;
+  align-items: center;
+  gap: 15px;
+}
+
+.quantity-control button {
+  width: 38px;
+  height: 38px;
+  border: 1px solid #D9C5C0;
+  border-radius: 7px;
+  background: #F8F3EF;
+  color: #8B2942;
+  font-size: 20px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.2s ease;
+}
+
+.quantity-control button:not(:disabled):hover {
+  background: #8B2942;
+  color: #FFFFFF;
+  border-color: #8B2942;
+}
+
+.quantity-control button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.quantity-control span {
+  min-width: 20px;
+  color: #33262A;
+  text-align: center;
+  font-weight: 600;
+}
+
+/* Booking Summary */
+.booking-summary {
+  margin: 0 8% 65px;
+  padding: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  background: #48232F;
+  border-radius: 10px;
+  color: #FFFFFF;
+  box-shadow: 0 6px 18px rgba(72, 35, 47, 0.12);
+}
+
+.booking-summary h2 {
+  margin: 0 0 10px;
+  color: #FFFFFF;
+  font-size: 19px;
+}
+
+.booking-summary p {
+  margin: 0;
+  color: #E8D8D1;
+  font-size: 13px;
+}
+
+.summary-total {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.summary-total span {
+  color: #E8D8D1;
+  font-size: 13px;
+}
+
+.summary-total strong {
+  color: #F2D9C9;
+  font-size: 28px;
+}
+
+.booking-summary .primary-button {
+  background: #F2D9C9;
+  color: #48232F;
+}
+
+.booking-summary .primary-button:hover:not(:disabled) {
+  background: #FFFFFF;
+}
+
+/* Footer */
+footer {
+  padding: 22px;
+  background: #48232F;
+  color: #F8F3EF;
+  text-align: center;
+  font-size: 13px;
+}
+
+/* Tablet Responsive */
+@media (max-width: 768px) {
+  .navbar {
+    padding: 0 5%;
+  }
+
+  .navbar nav {
+    gap: 14px;
+  }
+
+  .navbar nav a {
+    font-size: 12px;
+  }
+
+  .ticket-section {
+    padding: 45px 5%;
+  }
+
+  .ticket-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .booking-summary {
+    margin: 0 5% 45px;
+    flex-wrap: wrap;
+  }
+}
+
+/* Mobile Responsive */
+@media (max-width: 420px) {
+  .navbar {
+    height: auto;
+    padding-top: 16px;
+    padding-bottom: 16px;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .navbar nav {
+    gap: 20px;
+  }
+
+  .hero {
+    padding: 65px 18px;
+  }
+
+  .hero h1 {
+    font-size: 36px;
+  }
+
+  .booking-summary {
+    align-items: flex-start;
+    flex-direction: column;
+    padding: 24px;
+  }
+
+  .booking-summary .primary-button {
+    width: 100%;
+  }
+}
