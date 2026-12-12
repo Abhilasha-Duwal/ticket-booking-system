@@ -1,6 +1,8 @@
 import { api } from './axios'
 import type {
   BookingDetailResponse,
+  BookingListQuery,
+  BookingListResponse,
   BookingResponse,
   CreateBookingItem,
   SimulatedPaymentOutcome,
@@ -47,6 +49,31 @@ export async function getBooking(
       signal,
     },
   )
+
+  return data
+}
+
+export async function getBookings(
+  userId: string,
+  query: BookingListQuery,
+  signal?: AbortSignal,
+): Promise<BookingListResponse> {
+  const params: Record<string, string | number> = {
+    page: query.page,
+    limit: query.limit,
+  }
+
+  if (query.status) {
+    params.status = query.status
+  }
+
+  const { data } = await api.get<BookingListResponse>('/bookings', {
+    headers: {
+      'x-user-id': userId,
+    },
+    params,
+    signal,
+  })
 
   return data
 }

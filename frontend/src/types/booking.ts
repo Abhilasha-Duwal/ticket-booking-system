@@ -58,3 +58,28 @@ export interface BookingDetailResponse extends BookingResponse {
   updatedAt: string
   payment: BookingPaymentResponse | null
 }
+
+export interface BookingPagination {
+  page: number
+  limit: number
+  total: number
+  totalPages: number
+}
+
+/**
+ * Paginated history returned by `GET /bookings`.
+ */
+export interface BookingListResponse {
+  data: BookingDetailResponse[]
+  pagination: BookingPagination
+}
+
+/**
+ * Supported `GET /bookings` query parameters. `status` is omitted when the
+ * caller wants bookings in every status.
+ */
+export interface BookingListQuery {
+  page: number
+  limit: number
+  status?: BookingStatus
+}
