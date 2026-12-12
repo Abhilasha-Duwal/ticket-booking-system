@@ -8,7 +8,13 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'node:crypto';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import {
+  DataSource,
+  EntityManager,
+  FindOptionsWhere,
+  In,
+  Repository,
+} from 'typeorm';
 import {
   Booking,
   BookingItem,
@@ -32,6 +38,7 @@ import {
   BookingCreationResult,
   CreateBookingCommand,
   CreateBookingItem,
+  FindBookingsCommand,
   PayBookingCommand,
   PayBookingTransactionResult,
 } from './booking.types';
@@ -40,6 +47,7 @@ import {
   BookingResponseDto,
 } from './dto/booking-response.dto';
 import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
+import { BookingListResponseDto } from './dto/booking-list-response.dto';
 import {
   MAX_QUANTITY_PER_TICKET_TYPE,
   MAX_TOTAL_QUANTITY,
@@ -197,6 +205,126 @@ export class BookingService {
             completedAt: payment.completedAt,
           }
         : null,
+    };
+  }
+
+  /**
+   * Reads one page of a user's bookings. Pagination and ordering are applied
+   * by the database; items and payments are then fetched in two batched
+   * queries so a page never produces an N+1 read pattern. This path is
+   * strictly read-only: no transaction, lock, write or expiry processing.
+   */
+  async findBookingsForUser(
+    command: FindBookingsCommand,
+  ): Promise<BookingListResponseDto> {
+    const where: FindOptionsWhere<Booking> = { userId: command.userId };
+
+    if (command.status !== undefined) {
+      where.status = command.status;
+    }
+
+    // `select` uses entity property names. Omitting `idempotencyKey` here
+    // keeps the key out of the response even if the mapping changes later.
+    const [bookings, total] = await this.bookingRepository.findAndCount({
+      where,
+      select: {
+        id: true,
+        userId: true,
+        status: true,
+        totalAmount: true,
+        currency: true,
+        expiresAt: true,
+        paidAt: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+      order: { createdAt: 'DESC', id: 'DESC' },
+      skip: (command.page - 1) * command.limit,
+      take: command.limit,
+    });
+
+    const bookingIds = bookings.map((booking) => booking.id);
+
+    let bookingItems: BookingItem[] = [];
+    let payments: Payment[] = [];
+
+    if (bookingIds.length > 0) {
+      [bookingItems, payments] = await Promise.all([
+        this.bookingItemRepository.find({
+          where: { bookingId: In(bookingIds) },
+          order: { ticketTypeId: 'ASC' },
+        }),
+        // Only allowlisted payment columns are read; provider references and
+        // failure details must never leave the service.
+        this.paymentRepository.find({
+          where: { bookingId: In(bookingIds) },
+          select: {
+            bookingId: true,
+            status: true,
+            amount: true,
+            currency: true,
+            attemptedAt: true,
+            completedAt: true,
+          },
+        }),
+      ]);
+    }
+
+    const itemsByBookingId = new Map<string, BookingItem[]>();
+
+    for (const bookingItem of bookingItems) {
+      const items = itemsByBookingId.get(bookingItem.bookingId) ?? [];
+
+      items.push(bookingItem);
+      itemsByBookingId.set(bookingItem.bookingId, items);
+    }
+
+    const paymentByBookingId = new Map<string, Payment>();
+
+    for (const payment of payments) {
+      paymentByBookingId.set(payment.bookingId, payment);
+    }
+
+    return {
+      data: bookings.map((booking) => {
+        const payment = paymentByBookingId.get(booking.id);
+
+        return {
+          id: booking.id,
+          userId: booking.userId,
+          status: booking.status,
+          totalAmount: booking.totalAmount,
+          currency: booking.currency,
+          expiresAt: booking.expiresAt,
+          paidAt: booking.paidAt,
+          createdAt: booking.createdAt,
+          updatedAt: booking.updatedAt,
+          items: (itemsByBookingId.get(booking.id) ?? []).map(
+            (bookingItem) => ({
+              ticketTypeId: bookingItem.ticketTypeId,
+              ticketTypeName: bookingItem.ticketTypeNameSnapshot,
+              unitPrice: bookingItem.unitPriceSnapshot,
+              quantity: bookingItem.quantity,
+              lineTotal: bookingItem.lineTotal,
+            }),
+          ),
+          payment: payment
+            ? {
+                status: payment.status,
+                amount: payment.amount,
+                currency: payment.currency,
+                attemptedAt: payment.attemptedAt,
+                completedAt: payment.completedAt,
+              }
+            : null,
+        };
+      }),
+      pagination: {
+        page: command.page,
+        limit: command.limit,
+        total,
+        totalPages: Math.ceil(total / command.limit),
+      },
     };
   }
 

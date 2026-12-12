@@ -24,6 +24,13 @@ export type PayBookingCommand = {
   outcome: SimulatedPaymentOutcome;
 };
 
+export type FindBookingsCommand = {
+  userId: string;
+  page: number;
+  limit: number;
+  status?: BookingStatus;
+};
+
 /**
  * The settlement transaction never throws for a business outcome whose writes
  * must be committed (the request was paid, failed or expired). It returns this

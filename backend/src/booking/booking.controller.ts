@@ -8,14 +8,17 @@ import {
   HttpStatus,
   Param,
   Post,
+  Query,
   Res,
 } from '@nestjs/common';
 import type { Response } from 'express';
 import { BookingService } from './booking.service';
 import { BookingDetailResponseDto } from './dto/booking-detail-response.dto';
+import { BookingListResponseDto } from './dto/booking-list-response.dto';
 import { BookingResponseDto } from './dto/booking-response.dto';
 import { CreateBookingDto } from './dto/create-booking.dto';
 import { FindBookingParamsDto } from './dto/find-booking-params.dto';
+import { FindBookingsQueryDto } from './dto/find-bookings-query.dto';
 import { PayBookingDto } from './dto/pay-booking.dto';
 
 const MAX_HEADER_LENGTH = 64;
@@ -74,6 +77,19 @@ export class BookingController {
       userId: readRequiredHeader(userId, 'x-user-id'),
       bookingId: params.id,
       outcome: body.outcome,
+    });
+  }
+
+  @Get()
+  async findAll(
+    @Headers('x-user-id') userId: string | undefined,
+    @Query() query: FindBookingsQueryDto,
+  ): Promise<BookingListResponseDto> {
+    return this.bookingService.findBookingsForUser({
+      userId: readRequiredHeader(userId, 'x-user-id'),
+      page: query.page,
+      limit: query.limit,
+      status: query.status,
     });
   }
 
