@@ -1,9 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
-import { createBooking } from '../api/booking.api'
+import { createBooking, getBooking, payBooking } from '../api/booking.api'
 import { CURRENT_USER_ID } from '../api/current-user'
 import { getTicketTypes } from '../api/ticket.api'
+import {
+  clearStoredBookingId,
+  getStoredBookingId,
+  storeBookingId,
+} from '../lib/booking-storage'
 import { ApiError } from '../types/api-error'
-import type { BookingResponse, CreateBookingItem } from '../types/booking'
+import type {
+  BookingDetailResponse,
+  BookingResponse,
+  BookingStatus,
+  CreateBookingItem,
+  PaymentStatus,
+  SimulatedPaymentOutcome,
+} from '../types/booking'
 import type { TicketType } from '../types/ticket-type'
 
 const MAX_QUANTITY_PER_TICKET_TYPE = 10
@@ -11,11 +23,19 @@ const MAX_TOTAL_QUANTITY = 20
 
 type LoadState = 'loading' | 'success' | 'error'
 type SubmitState = 'idle' | 'submitting' | 'success' | 'error'
+type RestoreState = 'idle' | 'loading' | 'error'
+type PaymentState = 'idle' | 'submitting' | 'reconciling' | 'error'
 
 type BookingAttempt = {
   key: string
   fingerprint: string
   items: CreateBookingItem[]
+}
+
+type SectionHeading = {
+  eyebrow: string
+  title: string
+  description: string
 }
 
 /**
@@ -46,6 +66,40 @@ function formatDateTime(value: string): string {
   const date = new Date(value)
 
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+}
+
+function formatAmount(amount: string, currency: string): string {
+  return `$${amount} ${currency}`
+}
+
+function formatBookingStatus(status: BookingStatus): string {
+  switch (status) {
+    case 'PENDING_PAYMENT':
+      return 'Awaiting payment'
+    case 'CONFIRMED':
+      return 'Confirmed'
+    case 'PAYMENT_FAILED':
+      return 'Payment failed'
+    case 'EXPIRED':
+      return 'Expired'
+    case 'CANCELLED':
+      return 'Cancelled'
+    default:
+      return status
+  }
+}
+
+function formatPaymentStatus(status: PaymentStatus): string {
+  switch (status) {
+    case 'PENDING':
+      return 'Pending'
+    case 'SUCCEEDED':
+      return 'Succeeded'
+    case 'FAILED':
+      return 'Failed'
+    default:
+      return status
+  }
 }
 
 function maxQuantityFor(ticketType: TicketType): number {
@@ -80,7 +134,7 @@ function readErrorMessages(error: unknown): string[] {
     return [error.message]
   }
 
-  return ['The booking could not be completed. Please try again.']
+  return ['The request could not be completed. Please try again.']
 }
 
 function fingerprintItems(items: CreateBookingItem[]): string {
@@ -177,10 +231,195 @@ function getErrorGuidance(
   }
 
   if (statusCode === 500) {
-    return 'The server could not complete the booking. No booking was created, so it is safe to retry.'
+    return 'The server encountered an error while creating the booking. You can safely retry; the same booking attempt and idempotency key will be reused.'
   }
 
   return 'Fix the issues below, then try again.'
+}
+
+function getPaymentErrorTitle(
+  ambiguous: boolean,
+  statusCode: number | null,
+): string {
+  if (ambiguous) {
+    return 'Payment status unknown'
+  }
+
+  if (statusCode === 404) {
+    return 'Booking not found'
+  }
+
+  if (statusCode === 409) {
+    return 'Payment could not be completed'
+  }
+
+  if (statusCode === 400) {
+    return 'Payment request was rejected'
+  }
+
+  if (statusCode === 503) {
+    return 'Payment is temporarily unavailable'
+  }
+
+  if (statusCode === 500) {
+    return 'Payment could not be completed'
+  }
+
+  return 'Payment could not be started'
+}
+
+function getPaymentErrorGuidance(
+  ambiguous: boolean,
+  statusCode: number | null,
+): string {
+  if (ambiguous) {
+    return 'The payment request may have reached the server. We will not submit another payment until the booking state is confirmed.'
+  }
+
+  if (statusCode === 409) {
+    return 'This booking is no longer awaiting payment.'
+  }
+
+  if (statusCode === 400) {
+    return 'The payment request was rejected. Review the simulated outcome and try again.'
+  }
+
+  if (statusCode === 503) {
+    return 'The booking is temporarily busy. Please try again in a moment.'
+  }
+
+  if (statusCode === 500) {
+    return 'The server could not complete the payment. Check the booking status before trying again.'
+  }
+
+  return 'Check the details below and try again.'
+}
+
+function getPaymentButtonLabel(
+  paymentState: PaymentState,
+  paymentOutcome: SimulatedPaymentOutcome,
+): string {
+  if (paymentState === 'submitting') {
+    return 'Processing Simulated Payment…'
+  }
+
+  if (paymentState === 'reconciling') {
+    return 'Checking Payment Status…'
+  }
+
+  if (paymentState === 'error') {
+    return 'Try Payment Again'
+  }
+
+  return paymentOutcome === 'SUCCESS'
+    ? 'Simulate Successful Payment'
+    : 'Simulate Failed Payment'
+}
+
+function getBookingHeading(
+  restoreState: RestoreState,
+  bookingStatus: BookingStatus | null,
+): SectionHeading {
+  if (restoreState === 'loading') {
+    return {
+      eyebrow: 'RESTORING RESERVATION',
+      title: 'Checking Your Booking',
+      description:
+        'Please wait while we restore the booking saved on this device.',
+    }
+  }
+
+  if (restoreState === 'error') {
+    return {
+      eyebrow: 'YOUR RESERVATION',
+      title: 'Unable to Restore Booking',
+      description:
+        'Your saved booking reference is still on this device. Retry when the server is available.',
+    }
+  }
+
+  switch (bookingStatus) {
+    case 'PENDING_PAYMENT':
+      return {
+        eyebrow: 'YOUR RESERVATION',
+        title: 'Complete Your Payment',
+        description:
+          'Your tickets are reserved. Choose a simulated payment outcome to finish.',
+      }
+    case 'CONFIRMED':
+      return {
+        eyebrow: 'PAYMENT CONFIRMED',
+        title: 'Your Tickets Are Confirmed',
+        description:
+          'The simulated payment succeeded and your tickets are confirmed.',
+      }
+    case 'PAYMENT_FAILED':
+      return {
+        eyebrow: 'PAYMENT FAILED',
+        title: 'Payment Was Not Completed',
+        description:
+          'The simulated payment failed and your reservation was released.',
+      }
+    case 'EXPIRED':
+      return {
+        eyebrow: 'RESERVATION EXPIRED',
+        title: 'This Reservation Has Expired',
+        description:
+          'The held tickets were released and can be booked again.',
+      }
+    case 'CANCELLED':
+      return {
+        eyebrow: 'BOOKING CANCELLED',
+        title: 'This Booking Was Cancelled',
+        description: 'This booking can no longer be paid.',
+      }
+    case null:
+      return {
+        eyebrow: 'CHOOSE YOUR EXPERIENCE',
+        title: 'Available Tickets',
+        description: 'Select your ticket type and quantity.',
+      }
+    default:
+      return {
+        eyebrow: 'BOOKING STATUS',
+        title: 'Booking Update',
+        description: 'This booking is no longer awaiting payment.',
+      }
+  }
+}
+
+function getTerminalNote(status: BookingStatus): string {
+  switch (status) {
+    case 'CONFIRMED':
+      return 'Your tickets are confirmed. They are no longer available for other customers.'
+    case 'PAYMENT_FAILED':
+      return 'The simulated payment failed, so the reservation was released. This booking cannot be paid again; start a new booking to try again.'
+    case 'EXPIRED':
+      return 'The reservation expired and its held tickets were released. This booking can no longer be paid.'
+    case 'CANCELLED':
+      return 'This booking was cancelled and can no longer be paid.'
+    default:
+      return 'This booking is no longer awaiting payment.'
+  }
+}
+
+function getTerminalActionLabel(status: BookingStatus): string {
+  return status === 'CONFIRMED' ? 'Book More Tickets' : 'Book Again'
+}
+
+function getTerminalTitle(status: BookingStatus): string {
+  switch (status) {
+    case 'CONFIRMED':
+      return 'Payment successful'
+    case 'PAYMENT_FAILED':
+      return 'Payment unsuccessful'
+    case 'EXPIRED':
+      return 'Reservation expired'
+    case 'CANCELLED':
+      return 'Booking cancelled'
+    default:
+      return 'Booking updated'
+  }
 }
 
 function Tickets() {
@@ -194,13 +433,34 @@ function Tickets() {
   const [submitErrors, setSubmitErrors] = useState<string[]>([])
   const [lastErrorStatus, setLastErrorStatus] = useState<number | null>(null)
   const [ambiguous, setAmbiguous] = useState(false)
-  const [createdBooking, setCreatedBooking] =
-    useState<BookingResponse | null>(null)
   const [wasReplay, setWasReplay] = useState(false)
+
+  const [booking, setBooking] = useState<BookingResponse | null>(null)
+  const [bookingDetail, setBookingDetail] =
+    useState<BookingDetailResponse | null>(null)
+  const [selectionNotice, setSelectionNotice] = useState('')
+
+  const [restoreState, setRestoreState] = useState<RestoreState>(() =>
+    getStoredBookingId(CURRENT_USER_ID) ? 'loading' : 'idle',
+  )
+  const [restoreMessage, setRestoreMessage] = useState('')
+  const [restoreToken, setRestoreToken] = useState(0)
+
+  const [paymentOutcome, setPaymentOutcome] =
+    useState<SimulatedPaymentOutcome>('SUCCESS')
+  const [paymentState, setPaymentState] = useState<PaymentState>('idle')
+  const [paymentErrors, setPaymentErrors] = useState<string[]>([])
+  const [paymentErrorStatus, setPaymentErrorStatus] = useState<number | null>(
+    null,
+  )
+  const [paymentAmbiguous, setPaymentAmbiguous] = useState(false)
+  const [paymentNotice, setPaymentNotice] = useState('')
 
   const submittingRef = useRef(false)
   const attemptRef = useRef<BookingAttempt | null>(null)
   const isMountedRef = useRef(true)
+  const activeBookingIdRef = useRef<string | null>(null)
+  const payingRef = useRef(false)
 
   useEffect(() => {
     isMountedRef.current = true
@@ -209,6 +469,61 @@ function Tickets() {
       isMountedRef.current = false
     }
   }, [])
+
+  useEffect(() => {
+    const savedId = getStoredBookingId(CURRENT_USER_ID)
+
+    if (!savedId) {
+      return
+    }
+
+    const controller = new AbortController()
+
+    getBooking(savedId, CURRENT_USER_ID, controller.signal)
+      .then((detail) => {
+        if (controller.signal.aborted || !isMountedRef.current) {
+          return
+        }
+
+        activeBookingIdRef.current = detail.id
+        setBooking(detail)
+        setBookingDetail(detail)
+        setWasReplay(false)
+        setSelectionNotice('')
+        setRestoreState('idle')
+        setPaymentOutcome('SUCCESS')
+        setPaymentState('idle')
+        setPaymentErrors([])
+        setPaymentErrorStatus(null)
+        setPaymentAmbiguous(false)
+        setPaymentNotice('')
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || !isMountedRef.current) {
+          return
+        }
+
+        const statusCode = error instanceof ApiError ? error.statusCode : null
+
+        if (statusCode === 404) {
+          clearStoredBookingId(CURRENT_USER_ID)
+          activeBookingIdRef.current = null
+          setBooking(null)
+          setBookingDetail(null)
+          setRestoreState('idle')
+          setSelectionNotice(
+            'We could not find your saved booking. It may have been removed, or it belongs to another user. Please choose tickets again.',
+          )
+          setReloadToken((token) => token + 1)
+          return
+        }
+
+        setRestoreState('error')
+        setRestoreMessage(describeError(error))
+      })
+
+    return () => controller.abort()
+  }, [restoreToken])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -252,6 +567,54 @@ function Tickets() {
     setReloadToken((token) => token + 1)
   }
 
+  function retryRestore() {
+    setRestoreState('loading')
+    setRestoreMessage('')
+    setRestoreToken((token) => token + 1)
+  }
+
+  function resetPaymentFeedback() {
+    setPaymentOutcome('SUCCESS')
+    setPaymentState('idle')
+    setPaymentErrors([])
+    setPaymentErrorStatus(null)
+    setPaymentAmbiguous(false)
+    setPaymentNotice('')
+  }
+
+  function resetBookingState() {
+    activeBookingIdRef.current = null
+    setBooking(null)
+    setBookingDetail(null)
+    setWasReplay(false)
+    setSelectionNotice('')
+    setSubmitState('idle')
+    setSubmitErrors([])
+    setLastErrorStatus(null)
+    setAmbiguous(false)
+    attemptRef.current = null
+    resetPaymentFeedback()
+  }
+
+  function startNewBooking() {
+    clearStoredBookingId(CURRENT_USER_ID)
+    resetBookingState()
+    setQuantities({})
+    setReloadToken((token) => token + 1)
+  }
+
+  function handleBookingNotFound() {
+    clearStoredBookingId(CURRENT_USER_ID)
+    resetBookingState()
+    setRestoreState('idle')
+    setRestoreMessage('')
+    setSelectionNotice(
+      'We could not find that booking. It may have been removed, or it belongs to another user. Please choose tickets again.',
+    )
+    setQuantities({})
+    setReloadToken((token) => token + 1)
+  }
+
   function buildBookingItems(): CreateBookingItem[] {
     return ticketTypes
       .filter((ticketType) => (quantities[ticketType.id] ?? 0) > 0)
@@ -288,6 +651,22 @@ function Tickets() {
       setSubmitState('idle')
       setSubmitErrors([])
       setLastErrorStatus(null)
+    }
+  }
+
+  async function hydrateBooking(bookingId: string) {
+    try {
+      const detail = await getBooking(bookingId, CURRENT_USER_ID)
+
+      if (!isMountedRef.current || activeBookingIdRef.current !== bookingId) {
+        return
+      }
+
+      setBooking(detail)
+      setBookingDetail(detail)
+    } catch {
+      // The creation summary is still usable. Refresh/status checks can
+      // reconcile later.
     }
   }
 
@@ -336,7 +715,9 @@ function Tickets() {
       }
 
       attemptRef.current = null
-      setCreatedBooking(result.booking)
+      activeBookingIdRef.current = result.booking.id
+      setBooking(result.booking)
+      setBookingDetail(null)
       setWasReplay(result.replayed)
       setAmbiguous(false)
       setSubmitErrors([])
@@ -344,6 +725,13 @@ function Tickets() {
       setSubmitState('success')
       setQuantities({})
       setReloadToken((token) => token + 1)
+      setSelectionNotice('')
+      resetPaymentFeedback()
+      storeBookingId(CURRENT_USER_ID, result.booking.id)
+
+      if (result.booking.status !== 'PENDING_PAYMENT') {
+        void hydrateBooking(result.booking.id)
+      }
     } catch (error) {
       if (!isMountedRef.current) {
         return
@@ -386,14 +774,133 @@ function Tickets() {
     void submitBooking()
   }
 
-  function dismissConfirmation() {
-    setCreatedBooking(null)
-    setWasReplay(false)
-    setSubmitState('idle')
-    setSubmitErrors([])
-    setLastErrorStatus(null)
-    setAmbiguous(false)
-    attemptRef.current = null
+  async function reconcileBooking(bookingId: string) {
+    setPaymentState('reconciling')
+    setPaymentErrors([])
+    setPaymentErrorStatus(null)
+
+    try {
+      const detail = await getBooking(bookingId, CURRENT_USER_ID)
+
+      if (!isMountedRef.current || activeBookingIdRef.current !== bookingId) {
+        return
+      }
+
+      setBooking(detail)
+      setBookingDetail(detail)
+      setPaymentAmbiguous(false)
+      setPaymentState('idle')
+      setPaymentNotice(
+        detail.status === 'PENDING_PAYMENT'
+          ? 'We checked your booking. It is still awaiting payment, so a new payment attempt is safe.'
+          : '',
+      )
+
+      if (detail.status !== 'PENDING_PAYMENT') {
+        setReloadToken((token) => token + 1)
+      }
+    } catch (error) {
+      if (!isMountedRef.current) {
+        return
+      }
+
+      const statusCode = error instanceof ApiError ? error.statusCode : null
+
+      if (statusCode === 404) {
+        handleBookingNotFound()
+        return
+      }
+
+      setPaymentState('error')
+      setPaymentAmbiguous(true)
+      setPaymentErrors(readErrorMessages(error))
+      setPaymentErrorStatus(statusCode)
+    }
+  }
+
+  function checkPaymentStatus() {
+    if (!booking || payingRef.current) {
+      return
+    }
+
+    payingRef.current = true
+    void reconcileBooking(booking.id).finally(() => {
+      payingRef.current = false
+    })
+  }
+
+  async function submitPayment() {
+    const currentBooking = booking
+    const currentStatus =
+      bookingDetail?.status ?? currentBooking?.status ?? null
+
+    if (
+      !currentBooking ||
+      currentStatus !== 'PENDING_PAYMENT' ||
+      payingRef.current ||
+      paymentState === 'submitting' ||
+      paymentState === 'reconciling' ||
+      paymentAmbiguous
+    ) {
+      return
+    }
+
+    payingRef.current = true
+    setPaymentState('submitting')
+    setPaymentErrors([])
+    setPaymentErrorStatus(null)
+    setPaymentNotice('')
+    setPaymentAmbiguous(false)
+
+    try {
+      const detail = await payBooking(
+        currentBooking.id,
+        paymentOutcome,
+        CURRENT_USER_ID,
+      )
+
+      if (!isMountedRef.current) {
+        return
+      }
+
+      setBooking(detail)
+      setBookingDetail(detail)
+      setPaymentState('idle')
+      setPaymentNotice(
+        detail.status === 'PENDING_PAYMENT'
+          ? 'The payment is still pending. You can try again.'
+          : '',
+      )
+
+      if (detail.status !== 'PENDING_PAYMENT') {
+        setReloadToken((token) => token + 1)
+      }
+    } catch (error) {
+      if (!isMountedRef.current) {
+        return
+      }
+
+      const statusCode = error instanceof ApiError ? error.statusCode : null
+
+      if (statusCode === 404) {
+        handleBookingNotFound()
+        return
+      }
+
+      if (statusCode === 400) {
+        setPaymentState('error')
+        setPaymentAmbiguous(false)
+        setPaymentErrors(readErrorMessages(error))
+        setPaymentErrorStatus(statusCode)
+        return
+      }
+
+      // Timeouts, network failures, 409 conflicts and 5xx responses all mean
+      // the booking state must be checked before another payment is allowed.
+      await reconcileBooking(currentBooking.id)
+    } finally {
+      payingRef.current = false
+    }
   }
 
   const totalTickets = ticketTypes.reduce(
@@ -411,25 +918,50 @@ function Tickets() {
   const remainingTickets = Math.max(0, MAX_TOTAL_QUANTITY - totalTickets)
   const hasTickets = loadState === 'success' && ticketTypes.length > 0
   const selectionLocked = ambiguous || submitState === 'submitting'
-  const showConfirmation =
-    submitState === 'success' && createdBooking !== null
+  const bookingStatus = bookingDetail?.status ?? booking?.status ?? null
+  const heading = getBookingHeading(restoreState, bookingStatus)
+  const showSelection = restoreState === 'idle' && booking === null
+  const showPending =
+    restoreState === 'idle' && booking !== null && bookingStatus === 'PENDING_PAYMENT'
+  const showTerminal =
+    restoreState === 'idle' &&
+    booking !== null &&
+    bookingStatus !== null &&
+    bookingStatus !== 'PENDING_PAYMENT'
+  const paymentBusy =
+    paymentState === 'submitting' || paymentState === 'reconciling'
+  const paymentLocked = paymentBusy || paymentAmbiguous
 
   return (
     <main>
       <section className="ticket-section">
         <div className="section-heading">
-          <p className="eyebrow">
-            {showConfirmation ? 'YOUR RESERVATION' : 'CHOOSE YOUR EXPERIENCE'}
-          </p>
-          <h2>{showConfirmation ? 'Booking Confirmation' : 'Available Tickets'}</h2>
-          <p>
-            {showConfirmation
-              ? 'Your reservation has been created.'
-              : 'Select your ticket type and quantity.'}
-          </p>
+          <p className="eyebrow">{heading.eyebrow}</p>
+          <h2>{heading.title}</h2>
+          <p>{heading.description}</p>
         </div>
 
-        {showConfirmation && createdBooking ? (
+        {restoreState === 'loading' && (
+          <div className="ticket-status" role="status">
+            <p>Restoring your last booking…</p>
+          </div>
+        )}
+
+        {restoreState === 'error' && (
+          <div className="ticket-status" role="alert">
+            <p>Unable to restore your last booking.</p>
+            <p className="ticket-status-detail">{restoreMessage}</p>
+            <button
+              type="button"
+              className="primary-button"
+              onClick={retryRestore}
+            >
+              Try Again
+            </button>
+          </div>
+        )}
+
+        {showPending && booking && (
           <div className="booking-confirmation" aria-live="polite">
             <p className="eyebrow">BOOKING RESERVED</p>
             <h2>Your tickets are reserved</h2>
@@ -444,26 +976,222 @@ function Tickets() {
             <div className="booking-confirmation-meta">
               <div>
                 <span>Booking reference</span>
-                <strong>{createdBooking.id}</strong>
+                <strong>{booking.id}</strong>
               </div>
               <div>
                 <span>Status</span>
-                <strong>{createdBooking.status}</strong>
+                <strong>{formatBookingStatus(bookingStatus)}</strong>
               </div>
               <div>
                 <span>Total</span>
-                <strong>
-                  ${createdBooking.totalAmount} {createdBooking.currency}
-                </strong>
+                <strong>{formatAmount(booking.totalAmount, booking.currency)}</strong>
               </div>
               <div>
                 <span>Reserved until</span>
-                <strong>{formatDateTime(createdBooking.expiresAt)}</strong>
+                <strong>{formatDateTime(booking.expiresAt)}</strong>
               </div>
+              {bookingDetail?.payment && (
+                <div>
+                  <span>Payment</span>
+                  <strong>
+                    {formatPaymentStatus(bookingDetail.payment.status)}
+                  </strong>
+                </div>
+              )}
             </div>
 
             <ul className="booking-confirmation-items">
-              {createdBooking.items.map((item) => (
+              {booking.items.map((item) => (
+                <li
+                  className="booking-confirmation-item"
+                  key={item.ticketTypeId}
+                >
+                  <span>
+                    {item.ticketTypeName} × {item.quantity}
+                  </span>
+                  <strong>${item.lineTotal}</strong>
+                </li>
+              ))}
+            </ul>
+
+            <section
+              className="payment-panel"
+              aria-labelledby="payment-panel-heading"
+            >
+              <h3 id="payment-panel-heading">Simulated Payment</h3>
+              <p className="payment-simulation-note">
+                This is a simulation. No real card is charged and no payment
+                provider is contacted.
+              </p>
+
+              <fieldset className="payment-outcome" disabled={paymentLocked}>
+                <legend>Choose the simulated outcome</legend>
+
+                <label
+                  className={`payment-outcome-option${
+                    paymentOutcome === 'SUCCESS' ? ' selected' : ''
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="payment-outcome"
+                    value="SUCCESS"
+                    checked={paymentOutcome === 'SUCCESS'}
+                    onChange={() => setPaymentOutcome('SUCCESS')}
+                  />
+                  <span>
+                    <strong>Successful payment</strong>
+                    <small>
+                      Confirm this booking and mark the reserved tickets as
+                      sold.
+                    </small>
+                  </span>
+                </label>
+
+                <label
+                  className={`payment-outcome-option${
+                    paymentOutcome === 'FAILURE' ? ' selected' : ''
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="payment-outcome"
+                    value="FAILURE"
+                    checked={paymentOutcome === 'FAILURE'}
+                    onChange={() => setPaymentOutcome('FAILURE')}
+                  />
+                  <span>
+                    <strong>Failed payment</strong>
+                    <small>
+                      Release the reservation and return the held tickets to
+                      availability.
+                    </small>
+                  </span>
+                </label>
+              </fieldset>
+
+              {paymentNotice && (
+                <p className="payment-status-note" role="status">
+                  {paymentNotice}
+                </p>
+              )}
+
+              {paymentState === 'error' && (
+                <div className="booking-alert" role="alert">
+                  <h3>
+                    {getPaymentErrorTitle(
+                      paymentAmbiguous,
+                      paymentErrorStatus,
+                    )}
+                  </h3>
+                  <p>
+                    {getPaymentErrorGuidance(
+                      paymentAmbiguous,
+                      paymentErrorStatus,
+                    )}
+                  </p>
+
+                  {paymentErrors.length === 1 ? (
+                    <p className="booking-alert-message">
+                      {paymentErrors[0]}
+                    </p>
+                  ) : (
+                    <ul>
+                      {paymentErrors.map((message) => (
+                        <li key={message}>{message}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+
+              {paymentAmbiguous ? (
+                <button
+                  type="button"
+                  className="primary-button payment-submit"
+                  onClick={checkPaymentStatus}
+                  disabled={paymentBusy}
+                >
+                  {paymentBusy
+                    ? 'Checking Payment Status…'
+                    : 'Check Payment Status'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="primary-button payment-submit"
+                  onClick={() => void submitPayment()}
+                  disabled={paymentBusy}
+                >
+                  {getPaymentButtonLabel(paymentState, paymentOutcome)}
+                </button>
+              )}
+            </section>
+          </div>
+        )}
+
+        {showTerminal && booking && bookingStatus && (
+          <div className="booking-confirmation" aria-live="polite">
+            <p className="eyebrow">BOOKING RESULT</p>
+            <h2>{getTerminalTitle(bookingStatus)}</h2>
+
+            {wasReplay && (
+              <p className="booking-confirmation-replay">
+                Your existing reservation was restored through an idempotent
+                replay.
+              </p>
+            )}
+
+            <p className="booking-confirmation-terminal-note">
+              {getTerminalNote(bookingStatus)}
+            </p>
+
+            <div className="booking-confirmation-meta">
+              <div>
+                <span>Booking reference</span>
+                <strong>{booking.id}</strong>
+              </div>
+              <div>
+                <span>Status</span>
+                <strong>{formatBookingStatus(bookingStatus)}</strong>
+              </div>
+              <div>
+                <span>Total</span>
+                <strong>{formatAmount(booking.totalAmount, booking.currency)}</strong>
+              </div>
+              {bookingDetail?.paidAt && (
+                <div>
+                  <span>Paid at</span>
+                  <strong>{formatDateTime(bookingDetail.paidAt)}</strong>
+                </div>
+              )}
+              {!bookingDetail?.paidAt &&
+                bookingDetail?.payment?.completedAt && (
+                  <div>
+                    <span>Payment completed</span>
+                    <strong>
+                      {formatDateTime(bookingDetail.payment.completedAt)}
+                    </strong>
+                  </div>
+                )}
+              {bookingDetail?.payment && (
+                <div>
+                  <span>Payment</span>
+                  <strong>
+                    {formatPaymentStatus(bookingDetail.payment.status)}
+                  </strong>
+                </div>
+              )}
+              {!bookingDetail && bookingStatus === 'EXPIRED' && (
+                <div>
+                  <span>Reservation expired</span>
+                  <strong>{formatDateTime(booking.expiresAt)}</strong>
+                </div>
+              )}
+            </div>
+
+            <ul className="booking-confirmation-items">
+              {booking.items.map((item) => (
                 <li
                   className="booking-confirmation-item"
                   key={item.ticketTypeId}
@@ -477,20 +1205,28 @@ function Tickets() {
             </ul>
 
             <p className="booking-confirmation-note">
-              Payment is not implemented yet, so this booking remains pending
-              payment. Keep the booking reference for the payment phase.
+              This was a simulated payment. No real card was charged and no
+              payment provider was contacted.
             </p>
 
             <button
               type="button"
               className="primary-button"
-              onClick={dismissConfirmation}
+              onClick={startNewBooking}
             >
-              Book More Tickets
+              {getTerminalActionLabel(bookingStatus)}
             </button>
           </div>
-        ) : (
+        )}
+
+        {showSelection && (
           <>
+            {selectionNotice && (
+              <div className="booking-notice" role="status">
+                <p>{selectionNotice}</p>
+              </div>
+            )}
+
             {loadState === 'loading' && (
               <div className="ticket-status" role="status">
                 <p>Loading available tickets…</p>
@@ -605,7 +1341,7 @@ function Tickets() {
         )}
       </section>
 
-      {hasTickets && !showConfirmation && (
+      {showSelection && hasTickets && (
         <section className="booking-summary">
           <div>
             <h2>Booking Summary</h2>

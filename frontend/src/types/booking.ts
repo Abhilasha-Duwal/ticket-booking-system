@@ -5,6 +5,14 @@ export type BookingStatus =
   | 'EXPIRED'
   | 'CANCELLED'
 
+export type PaymentStatus = 'PENDING' | 'SUCCEEDED' | 'FAILED'
+
+/**
+ * The payment backend is simulated: the caller chooses the outcome it wants
+ * the simulation to produce. This is not a real payment intent.
+ */
+export type SimulatedPaymentOutcome = 'SUCCESS' | 'FAILURE'
+
 /**
  * The create request intentionally contains no prices. The backend loads and
  * snapshots prices from the ticket type records.
@@ -31,4 +39,22 @@ export interface BookingResponse {
   expiresAt: string
   createdAt: string
   items: BookingItemResponse[]
+}
+
+export interface BookingPaymentResponse {
+  status: PaymentStatus
+  amount: string
+  currency: string
+  attemptedAt: string
+  completedAt: string | null
+}
+
+/**
+ * Shape returned by `GET /bookings/:id` and `POST /bookings/:id/pay`.
+ * The booking creation response does not include these extra fields.
+ */
+export interface BookingDetailResponse extends BookingResponse {
+  paidAt: string | null
+  updatedAt: string
+  payment: BookingPaymentResponse | null
 }

@@ -353,6 +353,129 @@
   margin-top: 20px;
 }
 
+.booking-confirmation-terminal-note {
+  margin: 0 0 20px;
+  padding: 14px 16px;
+  background: #F8F3EF;
+  border-radius: 8px;
+  color: #55434A;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+/* Payment Panel */
+.payment-panel {
+  margin-top: 24px;
+  padding-top: 24px;
+  border-top: 1px solid #EADFD9;
+}
+
+.payment-panel h3 {
+  margin: 0 0 10px;
+  color: #48232F;
+  font-size: 20px;
+}
+
+.payment-simulation-note {
+  margin: 0 0 16px;
+  color: #796970;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.payment-outcome {
+  display: grid;
+  gap: 12px;
+  margin: 0 0 18px;
+  padding: 0;
+  border: 0;
+}
+
+.payment-outcome legend {
+  margin-bottom: 10px;
+  padding: 0;
+  color: #55434A;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.payment-outcome-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  background: #F8F3EF;
+  border: 1px solid #E8D8D1;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.payment-outcome-option:hover {
+  border-color: #C9A9A0;
+}
+
+.payment-outcome-option.selected {
+  border-color: #8B2942;
+  box-shadow: inset 3px 0 0 #8B2942;
+}
+
+.payment-outcome-option input {
+  margin-top: 4px;
+  accent-color: #8B2942;
+}
+
+.payment-outcome-option span {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.payment-outcome-option strong {
+  color: #48232F;
+  font-size: 14px;
+}
+
+.payment-outcome-option small {
+  color: #796970;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.payment-outcome:disabled .payment-outcome-option {
+  cursor: not-allowed;
+  opacity: 0.7;
+}
+
+.payment-status-note {
+  margin: 0 0 14px;
+  color: #8B2942;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.payment-submit {
+  margin-top: 4px;
+}
+
+.booking-notice {
+  max-width: 720px;
+  margin: 0 auto 24px;
+  padding: 14px 18px;
+  background: #F8F3EF;
+  border: 1px solid #E8D8D1;
+  border-left: 4px solid #8B2942;
+  border-radius: 8px;
+  color: #55434A;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.booking-notice p {
+  margin: 0;
+}
+
 /* Booking Summary */
 .booking-summary {
   margin: 0 8% 65px;
