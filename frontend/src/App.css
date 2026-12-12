@@ -230,6 +230,129 @@
   font-weight: 600;
 }
 
+/* Booking Feedback */
+.booking-alert {
+  max-width: 720px;
+  margin: 24px auto 0;
+  padding: 24px 28px;
+  background: #FFFCF9;
+  border: 1px solid #E8D8D1;
+  border-left: 4px solid #8B2942;
+  border-radius: 10px;
+}
+
+.booking-alert h3 {
+  margin: 0 0 10px;
+  color: #48232F;
+  font-size: 18px;
+}
+
+.booking-alert p {
+  margin: 0 0 10px;
+  color: #796970;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.booking-alert ul {
+  margin: 0 0 14px;
+  padding-left: 20px;
+  color: #8B2942;
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+.booking-alert .booking-alert-message {
+  color: #8B2942;
+}
+
+.booking-alert .primary-button {
+  margin-top: 6px;
+}
+
+/* Booking Confirmation */
+.booking-confirmation {
+  margin: 0 auto;
+  padding: 32px;
+  background: #FFFCF9;
+  border: 1px solid #E8D8D1;
+  border-top: 4px solid #8B2942;
+  border-radius: 10px;
+  box-shadow: 0 6px 18px rgba(72, 35, 47, 0.06);
+}
+
+.booking-confirmation h2 {
+  margin: 10px 0 18px;
+  color: #48232F;
+  font-size: 28px;
+}
+
+.booking-confirmation-replay {
+  margin: 0 0 18px;
+  color: #8B2942;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.booking-confirmation-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.booking-confirmation-meta div {
+  padding: 14px 16px;
+  background: #F8F3EF;
+  border-radius: 8px;
+}
+
+.booking-confirmation-meta span {
+  display: block;
+  margin-bottom: 6px;
+  color: #796970;
+  font-size: 12px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+}
+
+.booking-confirmation-meta strong {
+  color: #48232F;
+  font-size: 14px;
+  word-break: break-word;
+}
+
+.booking-confirmation-items {
+  margin: 0 0 20px;
+  padding: 0;
+  list-style: none;
+}
+
+.booking-confirmation-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid #EADFD9;
+  color: #55434A;
+  font-size: 14px;
+}
+
+.booking-confirmation-item strong {
+  color: #8B2942;
+}
+
+.booking-confirmation-note {
+  margin: 0 0 12px;
+  color: #796970;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.booking-confirmation .primary-button {
+  margin-top: 20px;
+}
+
 /* Booking Summary */
 .booking-summary {
   margin: 0 8% 65px;
@@ -315,6 +438,18 @@ footer {
   .booking-summary {
     margin: 0 5% 45px;
     flex-wrap: wrap;
+  }
+
+  .booking-alert {
+    padding: 20px;
+  }
+
+  .booking-confirmation {
+    padding: 24px 20px;
+  }
+
+  .booking-confirmation-meta {
+    grid-template-columns: 1fr;
   }
 }
 
