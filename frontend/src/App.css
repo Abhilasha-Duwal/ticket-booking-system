@@ -195,6 +195,41 @@
   font-weight: 600;
 }
 
+/* Ticket Loading, Error, and Empty States */
+.ticket-status {
+  max-width: 520px;
+  margin: 0 auto;
+  padding: 40px 30px;
+  background: #FFFCF9;
+  border: 1px solid #E8D8D1;
+  border-radius: 10px;
+  text-align: center;
+}
+
+.ticket-status p {
+  margin: 0 0 12px;
+  color: #796970;
+  font-size: 14px;
+}
+
+.ticket-status p:last-child {
+  margin-bottom: 0;
+}
+
+.ticket-status .ticket-status-detail {
+  color: #8B2942;
+  font-size: 13px;
+}
+
+.ticket-status .primary-button {
+  margin-top: 8px;
+}
+
+.ticket-sold-out {
+  color: #8B2942;
+  font-weight: 600;
+}
+
 /* Booking Summary */
 .booking-summary {
   margin: 0 8% 65px;
